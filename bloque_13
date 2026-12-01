@@ -1,0 +1,288 @@
+	else
+		if getCurrentMode() == "game" then
+			CdAction:FireServer("lobby")
+			pcall(GameCtx.setMode, "home", "play")
+			task.wait(0.45)
+		end
+		queueSinceAt = os.clock()
+		CdAction:FireServer("queue", { tc = target })
+	end
+end
+
+local function stepAutoMatchWithTarget(target: string)
+	scanControllers(false)
+	if IS_ROCHESS then
+		local s = App and App.session
+		local isBot = string.sub(target, 1, 4) == "bot:"
+		if App and App.searching then
+			updatePara(QuestStatusPara, "Searching (" .. target .. ")...")
+			task.wait(1.0)
+		elseif not s or s.kind == "idle" or s.over then
+			if s and s.over then
+				claimRoChessTasks()
+				refreshGoalsUI()
+				task.wait(CFG.MatchDelay)
+			end
+			if alive and (CFG.AutoMatchRunning or CFG.AutoQuestRunning) then
+				updatePara(QuestStatusPara, "Starting: " .. target)
+				startMatchTarget(target)
+				task.wait(isBot and 1.0 or 2.0)
+			end
+		else
+			updatePara(QuestStatusPara, "Playing: " .. target)
+		end
+		return
+	end
+
+	if IS_CHESSBLOX then
+		local tbl = getCbActiveTable()
+		local d = tbl and tbl.data
+		if type(d) == "table" and d.status == "playing" then
+			updatePara(QuestStatusPara, "Playing: " .. tostring(d.mode or target))
+		else
+			if d and d.status and d.status ~= "playing" then
+				claimCbDaily()
+				refreshGoalsUI()
+				task.wait(CFG.MatchDelay)
+			end
+			if alive and (CFG.AutoMatchRunning or CFG.AutoQuestRunning) then
+				updatePara(QuestStatusPara, "Starting: " .. target)
+				startMatchTarget(target)
+				task.wait(1.6)
+			end
+		end
+		return
+	end
+
+	if IS_CHESS_COOKIE then
+		local cm = CK.getMatch()
+		if cm then
+			updatePara(QuestStatusPara, "Playing: " .. tostring(cm.mode or target))
+		else
+			refreshGoalsUI()
+			task.wait(CFG.MatchDelay)
+			if alive and (CFG.AutoMatchRunning or CFG.AutoQuestRunning) then
+				updatePara(QuestStatusPara, "Starting: " .. target)
+				startMatchTarget(target)
+				task.wait(1.8)
+			end
+		end
+		return
+	end
+
+	local mode = getCurrentMode()
+	if mode == "puzzle" or mode == "lesson" or mode == "practice" then
+		ensureCdHomeForSwitch()
+		mode = getCurrentMode()
+	end
+
+	if mode == "home" then
+		queueSinceAt = 0
+		if string.sub(target, 1, 4) ~= "bot:" then
+			local banned, banSec = isCdQueueBanned()
+			if banned then
+				updatePara(QuestStatusPara, string.format("Queue timeout (%ds)...", banSec))
+				task.wait(1.5)
+				return
+			end
+		end
+		updatePara(QuestStatusPara, "Starting: " .. target)
+		startMatchTarget(target)
+		task.wait(string.sub(target, 1, 4) == "bot:" and 1.2 or 2.2)
+	elseif mode == "queue" then
+		if queueSinceAt == 0 then queueSinceAt = os.clock() end
+		local elapsed = math.floor(os.clock() - queueSinceAt)
+		updatePara(QuestStatusPara, string.format("Searching %s (%ds)...", target, elapsed))
+		task.wait(1.0)
+	elseif mode == "game" then
+		queueSinceAt = 0
+		local curGame = GameViewInst and type(GameViewInst.current) == "function" and GameViewInst.current() or nil
+		if curGame and (curGame.over or curGame.past or curGame.you == 0) then
+			refreshGoalsUI()
+			task.wait(CFG.MatchDelay)
+			if alive and (CFG.AutoMatchRunning or CFG.AutoQuestRunning) then
+				updatePara(QuestStatusPara, "Next match: " .. target)
+				startMatchTarget(target)
+				task.wait(string.sub(target, 1, 4) == "bot:" and 1.2 or 2.2)
+			end
+		else
+			updatePara(QuestStatusPara, "Playing: " .. target)
+		end
+	end
+end
+
+local function stopAllAutomation()
+	CFG.AutoQuestRunning = false
+	CFG.QuickFarmRunning = false
+	CFG.AutoPuzzleRunning = false
+	CFG.AutoMatchRunning = false
+	CFG.AutoLessonRunning = false
+	if AutoQuestToggleCtrl and type(AutoQuestToggleCtrl.Set) == "function" then
+		local cur = AutoQuestToggleCtrl.Get and AutoQuestToggleCtrl:Get()
+		if cur then elevateIdentity(); pcall(AutoQuestToggleCtrl.Set, AutoQuestToggleCtrl, false) end
+	end
+	if QuickFarmToggleCtrl and type(QuickFarmToggleCtrl.Set) == "function" then
+		local cur = QuickFarmToggleCtrl.Get and QuickFarmToggleCtrl:Get()
+		if cur then elevateIdentity(); pcall(QuickFarmToggleCtrl.Set, QuickFarmToggleCtrl, false) end
+	end
+end
+
+local function resolveQuestModeTarget(): string
+	if IS_CHESSBLOX then
+		if CFG.QuestMatchMode == "Ranked (Blitz)" or CFG.QuestMatchMode == "Ranked (Bullet)" or CFG.QuestMatchMode == "Ranked Match" then
+			return "cb:ranked"
+		end
+		return "cb:bot"
+	end
+	if IS_CHESS_COOKIE then
+		if CFG.QuestMatchMode == "Ranked (Blitz)" or CFG.QuestMatchMode == "Ranked (Bullet)" or CFG.QuestMatchMode == "Ranked Match" then
+			return "ck:ranked"
+		end
+		return "ck:bot"
+	end
+	if CFG.QuestMatchMode == "Ranked (Blitz)" then
+		return IS_ROCHESS and "3+0" or "blitz"
+	elseif CFG.QuestMatchMode == "Ranked (Bullet)" then
+		return IS_ROCHESS and "1+0" or "bullet"
+	end
+	return IS_ROCHESS and "bot:pebble" or "bot:pip"
+end
+
+local function startSmartAutoQuest()
+	if CFG.AutoQuestRunning then return end
+	CFG.QuickFarmRunning = false
+	CFG.AutoPuzzleRunning = false
+	CFG.AutoMatchRunning = false
+	if QuickFarmToggleCtrl and QuickFarmToggleCtrl.Get and QuickFarmToggleCtrl:Get() then
+		pcall(QuickFarmToggleCtrl.Set, QuickFarmToggleCtrl, false)
+	end
+
+	CFG.AutoQuestRunning = true
+	ensureAutoPlay(true)
+
+	task.spawn(function()
+		elevateIdentity()
+		scanControllers(true)
+		refreshGoalsUI()
+
+		if IS_ROCHESS then
+			claimRoChessTasks()
+			local function roHasPending(): boolean
+				local t = App and (App.tasks or (App.profile and App.profile.tasks))
+				if type(t) ~= "table" then return false end
+				local pMap, cMap, gMap = t.p or {}, t.c or {}, t.g or {}
+				for _, def in ipairs(RoConfig.DAILY_TASKS or {}) do
+					local goal = tonumber(gMap[def.id]) or def.goal or 1
+					if (tonumber(pMap[def.id]) or 0) < goal or not cMap[def.id] then return true end
+				end
+				return false
+			end
+
+			local target = resolveQuestModeTarget()
+			while alive and CFG.AutoQuestRunning do
+				claimRoChessTasks()
+				refreshGoalsUI()
+				if not roHasPending() then
+					updatePara(QuestStatusPara, "All daily tasks done & claimed!")
+					safeNotify({ Title = "Auto Quest", Content = "Daily tasks completed!", Duration = 3, Type = "Success" })
+					break
+				end
+				stepAutoMatchWithTarget(target)
+				task.wait(0.8)
+			end
+		elseif IS_CHESSBLOX or IS_CHESS_COOKIE then
+			if IS_CHESSBLOX then claimCbDaily() end
+			local target = resolveQuestModeTarget()
+			while alive and CFG.AutoQuestRunning do
+				if IS_CHESSBLOX then claimCbDaily() end
+				refreshGoalsUI()
+				stepAutoMatchWithTarget(target)
+				task.wait(0.8)
+			end
+		else
+			if getCurrentMode() == "game" and GameViewInst and type(GameViewInst.current) == "function" then
+				local curG = GameViewInst.current()
+				while alive and CFG.AutoQuestRunning and getCurrentMode() == "game" and curG and not curG.over and not curG.past and curG.you ~= 0 do
+					updatePara(QuestStatusPara, "Finishing active match...")
+					task.wait(0.8)
+					curG = GameViewInst.current()
+				end
+				if alive and CFG.AutoQuestRunning and curG and curG.over then
+					refreshGoalsUI()
+					ensureCdHomeForSwitch()
+				end
+			end
+
+			if alive and CFG.AutoQuestRunning and getCdGoalRemaining("lesson1") > 0 then
+				ensureCdHomeForSwitch()
+				runAutoLessonOnce()
+				task.wait(0.7)
+			end
+			if alive and CFG.AutoQuestRunning and getCdGoalRemaining("daily1") > 0 then
+				ensureCdHomeForSwitch()
+				runAutoPuzzle("daily", 1, "daily1")
+				while alive and CFG.AutoQuestRunning and CFG.AutoPuzzleRunning do task.wait(0.4) end
+				task.wait(0.7)
+			end
+			local remPuz = getCdGoalRemaining("puzzles5")
+			if alive and CFG.AutoQuestRunning and remPuz > 0 then
+				ensureCdHomeForSwitch()
+				runAutoPuzzle("rated", remPuz, "puzzles5")
+				while alive and CFG.AutoQuestRunning and CFG.AutoPuzzleRunning do task.wait(0.4) end
+				task.wait(0.7)
+			end
+			if alive and CFG.AutoQuestRunning and getCdGoalRemaining("rush5") > 0 then
+				ensureCdHomeForSwitch()
+				local meta = CdProgression.goal("rush5")
+				runAutoPuzzle("rush", meta and meta.target or 5, "rush5")
+				while alive and CFG.AutoQuestRunning and CFG.AutoPuzzleRunning do task.wait(0.4) end
+				task.wait(0.7)
+			end
+
+			while alive and CFG.AutoQuestRunning do
+				refreshGoalsUI()
+				local needBlitz = getCdGoalRemaining("blitz2") > 0
+				local needOnline = getCdGoalRemaining("online1") > 0
+				local needBotOrMatch = getCdGoalRemaining("play3") > 0 or getCdGoalRemaining("win1") > 0 or getCdGoalRemaining("mate1") > 0
+				if not (needBlitz or needOnline or needBotOrMatch) then
+					updatePara(QuestStatusPara, "All daily goals completed!")
+					safeNotify({ Title = "Auto Quest", Content = "Daily goals completed!", Duration = 3, Type = "Success" })
+					break
+				end
+
+				local target: string
+				if needBlitz then
+					target = "blitz"
+				elseif needOnline then
+					target = (CFG.QuestMatchMode == "Ranked (Bullet)") and "bullet" or "blitz"
+				else
+					target = resolveQuestModeTarget()
+				end
+
+				if string.sub(target, 1, 4) ~= "bot:" and needBotOrMatch then
+					local banned = isCdQueueBanned()
+					if banned then
+						target = "bot:pip"
+					end
+				end
+
+				stepAutoMatchWithTarget(target)
+				task.wait(0.8)
+			end
+		end
+
+		CFG.AutoQuestRunning = false
+		refreshGoalsUI()
+		if AutoQuestToggleCtrl and AutoQuestToggleCtrl.Get and AutoQuestToggleCtrl:Get() then
+			elevateIdentity()
+			pcall(AutoQuestToggleCtrl.Set, AutoQuestToggleCtrl, false)
+		end
+	end)
+end
+
+local FARM_TARGET_MAP: { [string]: { kind: string, value: string } } = {
+	["Ranked 3+0 (Blitz)"] = { kind = "match", value = "3+0" },
+	["Ranked 1+0 (Bullet)"] = { kind = "match", value = "1+0" },
+	["Ranked 10+0 (Rapid)"] = { kind = "match", value = "10+0" },
+	["Bot: Pebble (250)"] = { kind = "match", value = "bot:pebble" },
+	["Bot: Milo (400)"] = { kind = "match", value = "bot:milo" },

@@ -1,0 +1,89 @@
+					task.defer(applyCdSkinState)
+				end
+				return res
+			end
+		end
+	end
+
+	if GameViewInst and type(GameViewInst.apply) == "function" then
+		env._CdOrigGameApply = env._CdOrigGameApply or GameViewInst.apply
+		local origApply = env._CdOrigGameApply
+		GameViewInst.apply = function(stateData)
+			if alive and MOD_SKIN.unlocked and type(stateData) == "table" and (stateData.you == 1 or stateData.you == -1) then
+				patchCdProgressOnly()
+				local prog = GameCtx and GameCtx.profile and GameCtx.profile.progress
+				local eq = type(prog) == "table" and prog.equipped or MOD_SKIN.eq
+				applyCdActiveGameCosmetics(stateData, eq, false)
+			end
+			return origApply(stateData)
+		end
+	end
+
+	env._CdEquipInterceptor = function(cat: string, id: string): boolean
+		if not alive or not MOD_SKIN.unlocked then return false end
+		if isRealOwnedCdSkin(cat, id) then
+			MOD_SKIN.eq[cat] = id
+			task.defer(function()
+				applyCdSkinState()
+				if syncSkinDropdownsCb then syncSkinDropdownsCb() end
+			end)
+			saveSessionState()
+			return false
+		end
+		MOD_SKIN.eq[cat] = id
+		task.defer(function()
+			applyCdSkinState()
+			if syncSkinDropdownsCb then syncSkinDropdownsCb() end
+		end)
+		saveSessionState()
+		return true
+	end
+
+	if not env._CdNamecallHooked and type(hookMetamethodFn) == "function" and type(newCClosureFn) == "function"
+		and type(checkCallerFn) == "function" and type(getNamecallMethodFn) == "function"
+	then
+		env._CdNamecallHooked = true
+		local origNc: any
+		origNc = hookMetamethodFn(game, "__namecall", newCClosureFn(function(self, ...)
+			if env._CdSkinActive and not checkCallerFn() and self == CdAction and getNamecallMethodFn() == "FireServer" then
+				local actionName, payload = ...
+				if actionName == "equip" and type(payload) == "table"
+					and type(payload.category) == "string" and type(payload.id) == "string"
+					and type(env._CdEquipInterceptor) == "function"
+				then
+					if env._CdEquipInterceptor(payload.category, payload.id) then
+						return nil
+					end
+				end
+			end
+			return origNc(self, ...)
+		end))
+	end
+end
+
+local CB_2D_THEMES = {
+	{ id = "green", name = "Tournament" },
+	{ id = "walnut", name = "Walnut" },
+	{ id = "ocean", name = "Ocean" },
+	{ id = "midnight", name = "Midnight" },
+}
+
+local function snapshotRealCbSkins()
+	if not IS_CHESSBLOX then return nil end
+	if not env._CbRealSkins then
+		env._CbRealSkins = {
+			OwnedSkins = lp:GetAttribute("OwnedSkins") or "",
+			OwnedChairs = lp:GetAttribute("OwnedChairs") or "",
+			OwnedCutscenes = lp:GetAttribute("OwnedCutscenes") or "classic",
+			OwnedEmotes = lp:GetAttribute("OwnedEmotes") or "",
+			PieceSkin = lp:GetAttribute("PieceSkin"),
+			Chair = lp:GetAttribute("Chair"),
+			EquippedCutscene = lp:GetAttribute("EquippedCutscene") or "classic",
+			Set2DTheme = lp:GetAttribute("Set2DTheme"),
+		}
+	end
+	return env._CbRealSkins
+end
+
+local function buildCbIdCsv(listTbl: any): string
+	if type(listTbl) ~= "table" then return "" end

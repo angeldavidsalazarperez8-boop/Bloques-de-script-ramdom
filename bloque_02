@@ -1,0 +1,288 @@
+							local nf = f + df
+							if nf >= 0 and nf <= 7 then
+								local capSq = nr * 8 + nf + 1
+								local target = b[capSq] or 0
+								if (target ~= 0 and (target > 0) ~= (turn > 0)) or (epSq ~= 0 and capSq == epSq) then
+									if isPromo then
+										for _, pr in ipairs(promoRanks) do addPseudo(sq, capSq, pr) end
+									else
+										addPseudo(sq, capSq, 0)
+									end
+								end
+							end
+						end
+					end
+				elseif ap == 2 or ap == 6 then
+					for _, d in ipairs(ap == 2 and KNIGHT_OFFS or KING_OFFS) do
+						local nf, nr = f + d[1], r + d[2]
+						if nf >= 0 and nf <= 7 and nr >= 0 and nr <= 7 then
+							local tSq = nr * 8 + nf + 1
+							local target = b[tSq] or 0
+							if target == 0 or (target > 0) ~= (turn > 0) then
+								addPseudo(sq, tSq, 0)
+							end
+						end
+					end
+					if ap == 6 then
+						if turn == 1 and sq == 5 then
+							if bit32.band(castle, 1) ~= 0 and b[6] == 0 and b[7] == 0 and b[8] == 4
+								and not isAttacked(b, 5, opp) and not isAttacked(b, 6, opp) and not isAttacked(b, 7, opp) then
+								addPseudo(5, 7, 0)
+							end
+							if bit32.band(castle, 2) ~= 0 and b[4] == 0 and b[3] == 0 and b[2] == 0 and b[1] == 4
+								and not isAttacked(b, 5, opp) and not isAttacked(b, 4, opp) and not isAttacked(b, 3, opp) then
+								addPseudo(5, 3, 0)
+							end
+						elseif turn == -1 and sq == 61 then
+							if bit32.band(castle, 4) ~= 0 and b[62] == 0 and b[63] == 0 and b[64] == -4
+								and not isAttacked(b, 61, opp) and not isAttacked(b, 62, opp) and not isAttacked(b, 63, opp) then
+								addPseudo(61, 63, 0)
+							end
+							if bit32.band(castle, 8) ~= 0 and b[60] == 0 and b[59] == 0 and b[58] == 0 and b[57] == -4
+								and not isAttacked(b, 61, opp) and not isAttacked(b, 60, opp) and not isAttacked(b, 59, opp) then
+								addPseudo(61, 59, 0)
+							end
+						end
+					end
+				else
+					local dirs = (ap == 3 and DIAG_DIRS) or (ap == 4 and ORTHO_DIRS) or ALL_DIRS
+					for _, d in ipairs(dirs) do
+						local nf, nr = f + d[1], r + d[2]
+						while nf >= 0 and nf <= 7 and nr >= 0 and nr <= 7 do
+							local tSq = nr * 8 + nf + 1
+							local target = b[tSq] or 0
+							if target == 0 then
+								addPseudo(sq, tSq, 0)
+							else
+								if (target > 0) ~= (turn > 0) then addPseudo(sq, tSq, 0) end
+								break
+							end
+							nf += d[1]; nr += d[2]
+						end
+					end
+				end
+			end
+		end
+
+		local out: { NormMove } = {}
+		for _, mv in ipairs(pseudo) do
+			local u = makeMove(b, castle, epSq, mv)
+			local kSq = findKing(b, turn)
+			local safe = (kSq == 0) or not isAttacked(b, kSq, opp)
+			unmakeMove(b, u)
+			if safe then table.insert(out, mv) end
+		end
+		return out
+	end
+
+	local function seeMove(b: { number }, fromSq: number, toSq: number, promo: number?): number
+		local mover = b[fromSq] or 0
+		if mover == 0 then return 0 end
+		local side = mover > 0 and 1 or -1
+		local pr = promo or 0
+		local victim = math.abs(b[toSq] or 0)
+		local epCap = 0
+		if victim == 0 and math.abs(mover) == 1 and ((fromSq - toSq) % 8 ~= 0) then
+			victim = 1
+			local cand = toSq - 8 * side
+			if cand >= 1 and cand <= 64 and b[cand] ~= 0 then epCap = cand end
+		end
+		local onSqType = (pr ~= 0) and pr or math.abs(mover)
+		local gain = table.create(16, 0)
+		local cSq = table.create(16, 0)
+		local cVal = table.create(16, 0)
+		local cN = 0
+
+		local function clearSq(sq: number)
+			cN += 1
+			cSq[cN] = sq
+			cVal[cN] = b[sq]
+			b[sq] = 0
+		end
+
+		local d = 1
+		gain[1] = (PIECE_VALUES[victim] or 0) + ((pr ~= 0) and ((PIECE_VALUES[pr] or 900) - 100) or 0)
+		clearSq(fromSq)
+		if epCap ~= 0 then clearSq(epCap) end
+
+		local f0, r0 = (toSq - 1) % 8, (toSq - 1) // 8
+		local curSide = -side
+		local curVal = PIECE_VALUES[onSqType] or 100
+
+		local function leastAttacker(attSide: number): (number, number)
+			local pRank = r0 - attSide
+			if pRank >= 0 and pRank <= 7 then
+				for _, df in ipairs({ -1, 1 }) do
+					local nf = f0 + df
+					if nf >= 0 and nf <= 7 then
+						local sq = pRank * 8 + nf + 1
+						if b[sq] == attSide then return sq, 1 end
+					end
+				end
+			end
+			for _, off in ipairs(KNIGHT_OFFS) do
+				local nf, nr = f0 + off[1], r0 + off[2]
+				if nf >= 0 and nf <= 7 and nr >= 0 and nr <= 7 then
+					local sq = nr * 8 + nf + 1
+					if b[sq] == attSide * 2 then return sq, 2 end
+				end
+			end
+			local bestSq, bestType = 0, 99
+			for _, off in ipairs(DIAG_DIRS) do
+				local nf, nr = f0 + off[1], r0 + off[2]
+				while nf >= 0 and nf <= 7 and nr >= 0 and nr <= 7 do
+					local sq = nr * 8 + nf + 1
+					local p = b[sq] or 0
+					if p ~= 0 then
+						if (p == attSide * 3 or p == attSide * 5) and math.abs(p) < bestType then
+							bestSq, bestType = sq, math.abs(p)
+						end
+						break
+					end
+					nf += off[1]; nr += off[2]
+				end
+			end
+			for _, off in ipairs(ORTHO_DIRS) do
+				local nf, nr = f0 + off[1], r0 + off[2]
+				while nf >= 0 and nf <= 7 and nr >= 0 and nr <= 7 do
+					local sq = nr * 8 + nf + 1
+					local p = b[sq] or 0
+					if p ~= 0 then
+						if (p == attSide * 4 or p == attSide * 5) and math.abs(p) < bestType then
+							bestSq, bestType = sq, math.abs(p)
+						end
+						break
+					end
+					nf += off[1]; nr += off[2]
+				end
+			end
+			if bestSq ~= 0 then return bestSq, bestType end
+			for _, off in ipairs(KING_OFFS) do
+				local nf, nr = f0 + off[1], r0 + off[2]
+				if nf >= 0 and nf <= 7 and nr >= 0 and nr <= 7 then
+					local sq = nr * 8 + nf + 1
+					if b[sq] == attSide * 6 then return sq, 6 end
+				end
+			end
+			return 0, 0
+		end
+
+		while d < 14 do
+			local attSq, attType = leastAttacker(curSide)
+			if attSq == 0 then break end
+			d += 1
+			gain[d] = curVal - gain[d - 1]
+			if math.max(-gain[d - 1], gain[d]) < 0 then break end
+			clearSq(attSq)
+			curVal = PIECE_VALUES[attType] or 0
+			curSide = -curSide
+		end
+		for i = cN, 1, -1 do
+			b[cSq[i]] = cVal[i]
+		end
+		for i = d - 1, 1, -1 do
+			gain[i] = -math.max(-gain[i], gain[i + 1])
+		end
+		return gain[1]
+	end
+
+	local function evalStatic(b: { number }, sideToMove: number): number
+		local score = 0
+		for sq = 1, 64 do
+			local p = b[sq] or 0
+			if p ~= 0 then
+				local absP = math.abs(p)
+				local val = PIECE_VALUES[absP] or 0
+				local f = (sq - 1) % 8
+				local r = (sq - 1) // 8
+				local pstIdx = (p > 0) and ((7 - r) * 8 + f + 1) or (r * 8 + f + 1)
+				if absP == 1 then
+					val += PST_PAWN[pstIdx] or 0
+				elseif absP == 2 then
+					val += PST_KNIGHT[pstIdx] or 0
+				elseif absP == 3 or absP == 5 then
+					val += ((3.5 - math.abs(f - 3.5)) + (3.5 - math.abs(r - 3.5))) * 3
+				end
+				score += (p > 0) and val or -val
+			end
+		end
+		return score * sideToMove
+	end
+
+	local function hasLegalMove(b: { number }, turn: number, castle: number, epSq: number): boolean
+		local opp = -turn
+		local function tryMove(f: number, t: number, pr: number): boolean
+			local u = makeMove(b, castle, epSq, { from64 = f, to64 = t, promo = pr })
+			local kSq = findKing(b, turn)
+			local safe = (kSq == 0) or not isAttacked(b, kSq, opp)
+			unmakeMove(b, u)
+			return safe
+		end
+		for sq = 1, 64 do
+			local p = b[sq] or 0
+			if p ~= 0 and (p > 0) == (turn > 0) then
+				local ap = math.abs(p)
+				local f, r = (sq - 1) % 8, (sq - 1) // 8
+				if ap == 1 then
+					local nr = r + turn
+					if nr >= 0 and nr <= 7 then
+						local fwd = nr * 8 + f + 1
+						local pr = (nr == 7 or nr == 0) and 5 or 0
+						if b[fwd] == 0 and tryMove(sq, fwd, pr) then return true end
+						for _, df in ipairs({ -1, 1 }) do
+							local nf = f + df
+							if nf >= 0 and nf <= 7 then
+								local capSq = nr * 8 + nf + 1
+								local target = b[capSq] or 0
+								if ((target ~= 0 and (target > 0) ~= (turn > 0)) or (epSq ~= 0 and capSq == epSq)) and tryMove(sq, capSq, pr) then
+									return true
+								end
+							end
+						end
+					end
+				elseif ap == 2 or ap == 6 then
+					for _, d in ipairs(ap == 2 and KNIGHT_OFFS or KING_OFFS) do
+						local nf, nr = f + d[1], r + d[2]
+						if nf >= 0 and nf <= 7 and nr >= 0 and nr <= 7 then
+							local tSq = nr * 8 + nf + 1
+							local target = b[tSq] or 0
+							if (target == 0 or (target > 0) ~= (turn > 0)) and tryMove(sq, tSq, 0) then return true end
+						end
+					end
+				else
+					local dirs = (ap == 3 and DIAG_DIRS) or (ap == 4 and ORTHO_DIRS) or ALL_DIRS
+					for _, d in ipairs(dirs) do
+						local nf, nr = f + d[1], r + d[2]
+						while nf >= 0 and nf <= 7 and nr >= 0 and nr <= 7 do
+							local tSq = nr * 8 + nf + 1
+							local target = b[tSq] or 0
+							if target == 0 then
+								if tryMove(sq, tSq, 0) then return true end
+							else
+								if (target > 0) ~= (turn > 0) and tryMove(sq, tSq, 0) then return true end
+								break
+							end
+							nf += d[1]; nr += d[2]
+						end
+					end
+				end
+			end
+		end
+		return false
+	end
+
+	local function findMateInOne(b: { number }, turn: number, castle: number, epSq: number, legals: { NormMove }): NormMove?
+		local opp = -turn
+		local oppK = findKing(b, opp)
+		if oppK == 0 then return nil end
+		for _, mv in ipairs(legals) do
+			local u, nc, nep = makeMove(b, castle, epSq, mv)
+			local isMate = isAttacked(b, oppK, turn) and not hasLegalMove(b, opp, nc, nep)
+			unmakeMove(b, u)
+			if isMate then return mv end
+		end
+		return nil
+	end
+
+	local function search(boardIn: { number }, turn: number, fen: string?, legals: { NormMove }, maxDepth: number, timeBudgetSec: number): (NormMove, number)
+		local castle, epSq = parseFenMeta(fen)

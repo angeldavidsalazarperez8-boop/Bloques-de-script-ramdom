@@ -1,0 +1,288 @@
+		return false, "bad json", elapsed
+	end
+	return true, data, elapsed
+end
+
+local function isGuiActuallyVisible(gui: Instance?): boolean
+	local cur: Instance? = gui
+	while cur do
+		if cur:IsA("GuiObject") then
+			if not cur.Visible then return false end
+		elseif cur:IsA("LayerCollector") then
+			return cur.Enabled
+		end
+		cur = cur.Parent
+	end
+	return false
+end
+
+local function sq64ToAlg(sq: number): string
+	return string.char(97 + (sq - 1) % 8) .. tostring((sq - 1) // 8 + 1)
+end
+
+local function algToSq64(sqStr: string): number?
+	if #sqStr ~= 2 then return nil end
+	local f = string.byte(sqStr, 1) - 97
+	local r = tonumber(string.sub(sqStr, 2, 2))
+	if not r or f < 0 or f > 7 or r < 1 or r > 8 then return nil end
+	return (r - 1) * 8 + f + 1
+end
+
+local function countPiecesAndKings64(board64: { number }): (number, number, number)
+	local total, wk, bk = 0, 0, 0
+	for i = 1, 64 do
+		local p = board64[i] or 0
+		if p ~= 0 then
+			total += 1
+			if p == 6 then wk += 1 elseif p == -6 then bk += 1 end
+		end
+	end
+	return total, wk, bk
+end
+
+local function sanitizeFen64(fen: string?, board64: { number }?, turn: number?): string?
+	if type(fen) ~= "string" or #fen == 0 then return nil end
+	if not board64 then return fen end
+	local parts = string.split(fen, " ")
+	if #parts < 4 then return fen end
+
+	local castle = parts[3] or "-"
+	if castle ~= "-" then
+		local out = ""
+		if castle:find("K", 1, true) and board64[5] == 6 and board64[8] == 4 then out ..= "K" end
+		if castle:find("Q", 1, true) and board64[5] == 6 and board64[1] == 4 then out ..= "Q" end
+		if castle:find("k", 1, true) and board64[61] == -6 and board64[64] == -4 then out ..= "k" end
+		if castle:find("q", 1, true) and board64[61] == -6 and board64[57] == -4 then out ..= "q" end
+		parts[3] = (out ~= "") and out or "-"
+	end
+
+	local epStr = parts[4] or "-"
+	if epStr ~= "-" then
+		local epSq = algToSq64(epStr)
+		local t = turn or (parts[2] == "b" and -1 or 1)
+		local validEp = false
+		if epSq then
+			local epFile = (epSq - 1) % 8
+			local rankSq = epSq - 8 * t
+			for _, df in ipairs({ -1, 1 }) do
+				local nf = epFile + df
+				if nf >= 0 and nf <= 7 then
+					local adj = rankSq + df
+					if adj >= 1 and adj <= 64 and board64[adj] == t then
+						validEp = true
+						break
+					end
+				end
+			end
+		end
+		if not validEp then parts[4] = "-" end
+	end
+
+	parts[5] = parts[5] or "0"
+	parts[6] = parts[6] or "1"
+	return table.concat(parts, " ")
+end
+
+local function cachePut(key: string, value: any)
+	if not evalCache[key] then
+		table.insert(cacheOrder, key)
+		if #cacheOrder > 300 then
+			local oldest = table.remove(cacheOrder, 1)
+			if oldest then evalCache[oldest] = nil end
+		end
+	end
+	evalCache[key] = value
+end
+
+local function formatCpEval(cp: number): string
+	local pawns = cp / 100
+	return (pawns >= 0) and string.format("+%.2f", pawns) or string.format("%.2f", pawns)
+end
+
+type NormMove = {
+	uci: string,
+	from64: number,
+	to64: number,
+	promo: number,
+	san: string?,
+	raw: any,
+}
+
+type StateSnapshot = {
+	fen: string?,
+	board64: { number },
+	turn: number,
+	legalMoves: { NormMove },
+	bv: any,
+}
+
+local function isValidCdBoardView(bv: any): boolean
+	return type(bv) == "table"
+		and type(bv.cells) == "table"
+		and typeof(bv.frame) == "Instance"
+		and bv.frame.Parent ~= nil
+		and type(bv.state) == "table"
+		and type(bv.state.board) == "table"
+end
+
+local function scoreCdBoardView(bv: any): number
+	if not isValidCdBoardView(bv) then return -1 end
+	local score = 0
+	if isGuiActuallyVisible(bv.frame) then score += 100 elseif bv.frame.Visible then score += 20 end
+	if type(bv.onMove) == "function" then score += 30 end
+	if type(bv.legal) == "table" and #bv.legal > 0 then score += 50 end
+	if bv.side == 1 or bv.side == -1 then score += 40 end
+	return score
+end
+
+local Engine64: any = (function()
+	local KNIGHT_OFFS = { { -2, -1 }, { -2, 1 }, { -1, -2 }, { -1, 2 }, { 1, -2 }, { 1, 2 }, { 2, -1 }, { 2, 1 } }
+	local KING_OFFS = { { -1, -1 }, { 0, -1 }, { 1, -1 }, { -1, 0 }, { 1, 0 }, { -1, 1 }, { 0, 1 }, { 1, 1 } }
+	local ORTHO_DIRS = { { 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 } }
+	local DIAG_DIRS = { { 1, 1 }, { 1, -1 }, { -1, 1 }, { -1, -1 } }
+	local ALL_DIRS = { { 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 }, { 1, 1 }, { 1, -1 }, { -1, 1 }, { -1, -1 } }
+	local PROMO_LETTERS = { [2] = "n", [3] = "b", [4] = "r", [5] = "q" }
+
+	local function parseFenMeta(fen: string?): (number, number)
+		local castle, epSq = 0, 0
+		if type(fen) ~= "string" then return 0, 0 end
+		local parts = string.split(fen, " ")
+		local c = parts[3]
+		if c and c ~= "-" then
+			if c:find("K", 1, true) then castle += 1 end
+			if c:find("Q", 1, true) then castle += 2 end
+			if c:find("k", 1, true) then castle += 4 end
+			if c:find("q", 1, true) then castle += 8 end
+		end
+		local ep = parts[4]
+		if ep and ep ~= "-" then epSq = algToSq64(ep) or 0 end
+		return castle, epSq
+	end
+
+	local function findKing(b: { number }, side: number): number
+		local target = side * 6
+		for i = 1, 64 do
+			if b[i] == target then return i end
+		end
+		return 0
+	end
+
+	local function isAttacked(b: { number }, sq: number, bySide: number): boolean
+		if sq < 1 or sq > 64 then return false end
+		local f, r = (sq - 1) % 8, (sq - 1) // 8
+		local pRank = r - bySide
+		if pRank >= 0 and pRank <= 7 then
+			local pawn = bySide
+			if f > 0 and b[pRank * 8 + f] == pawn then return true end
+			if f < 7 and b[pRank * 8 + f + 2] == pawn then return true end
+		end
+		local kn = bySide * 2
+		for _, d in ipairs(KNIGHT_OFFS) do
+			local nf, nr = f + d[1], r + d[2]
+			if nf >= 0 and nf <= 7 and nr >= 0 and nr <= 7 and b[nr * 8 + nf + 1] == kn then return true end
+		end
+		local kg = bySide * 6
+		for _, d in ipairs(KING_OFFS) do
+			local nf, nr = f + d[1], r + d[2]
+			if nf >= 0 and nf <= 7 and nr >= 0 and nr <= 7 and b[nr * 8 + nf + 1] == kg then return true end
+		end
+		local rk, qn = bySide * 4, bySide * 5
+		for _, d in ipairs(ORTHO_DIRS) do
+			local nf, nr = f + d[1], r + d[2]
+			while nf >= 0 and nf <= 7 and nr >= 0 and nr <= 7 do
+				local p = b[nr * 8 + nf + 1]
+				if p ~= 0 then
+					if p == rk or p == qn then return true end
+					break
+				end
+				nf += d[1]; nr += d[2]
+			end
+		end
+		local bs = bySide * 3
+		for _, d in ipairs(DIAG_DIRS) do
+			local nf, nr = f + d[1], r + d[2]
+			while nf >= 0 and nf <= 7 and nr >= 0 and nr <= 7 do
+				local p = b[nr * 8 + nf + 1]
+				if p ~= 0 then
+					if p == bs or p == qn then return true end
+					break
+				end
+				nf += d[1]; nr += d[2]
+			end
+		end
+		return false
+	end
+
+	local function makeMove(b: { number }, castle: number, epSq: number, mv: any): (any, number, number)
+		local f, t, promo = mv.from64, mv.to64, mv.promo or 0
+		local moved = b[f] or 0
+		local captured = b[t] or 0
+		local epCapSq, rookFrom, rookTo, oldRook = 0, 0, 0, 0
+		local turn = moved > 0 and 1 or -1
+
+		if math.abs(moved) == 1 and t == epSq and captured == 0 then
+			epCapSq = t - 8 * turn
+			captured = b[epCapSq] or 0
+			b[epCapSq] = 0
+		elseif math.abs(moved) == 6 and math.abs(t - f) == 2 then
+			if t > f then rookFrom, rookTo = t + 1, t - 1 else rookFrom, rookTo = t - 2, t + 1 end
+			oldRook = b[rookFrom] or 0
+			b[rookTo] = oldRook
+			b[rookFrom] = 0
+		end
+
+		b[f] = 0
+		b[t] = (promo ~= 0) and (turn * promo) or moved
+
+		local newCastle = castle
+		if newCastle ~= 0 then
+			if f == 5 then newCastle = bit32.band(newCastle, 12)
+			elseif f == 8 or t == 8 then newCastle = bit32.band(newCastle, 14)
+			elseif f == 1 or t == 1 then newCastle = bit32.band(newCastle, 13) end
+			if f == 61 then newCastle = bit32.band(newCastle, 3)
+			elseif f == 64 or t == 64 then newCastle = bit32.band(newCastle, 11)
+			elseif f == 57 or t == 57 then newCastle = bit32.band(newCastle, 7) end
+		end
+		local newEp = (math.abs(moved) == 1 and math.abs(t - f) == 16) and ((f + t) // 2) or 0
+		return { f = f, t = t, m = moved, c = captured, ep = epCapSq, rf = rookFrom, rt = rookTo, rk = oldRook }, newCastle, newEp
+	end
+
+	local function unmakeMove(b: { number }, u: any)
+		b[u.f] = u.m
+		b[u.t] = (u.ep == 0) and u.c or 0
+		if u.ep ~= 0 then b[u.ep] = u.c end
+		if u.rf ~= 0 then b[u.rf] = u.rk; b[u.rt] = 0 end
+	end
+
+	local function legalMoves(b: { number }, turn: number, castle: number, epSq: number, skipUci: boolean?): { NormMove }
+		local pseudo: { any } = {}
+		local opp = -turn
+		local promoRanks = { 5, 4, 3, 2 }
+
+		local function addPseudo(f: number, t: number, pr: number)
+			local uci = skipUci and "" or (sq64ToAlg(f) .. sq64ToAlg(t) .. (PROMO_LETTERS[pr] or ""))
+			table.insert(pseudo, { uci = uci, from64 = f, to64 = t, promo = pr })
+		end
+
+		for sq = 1, 64 do
+			local p = b[sq] or 0
+			if p ~= 0 and (p > 0) == (turn > 0) then
+				local ap = math.abs(p)
+				local f, r = (sq - 1) % 8, (sq - 1) // 8
+				if ap == 1 then
+					local nr = r + turn
+					if nr >= 0 and nr <= 7 then
+						local fwd = nr * 8 + f + 1
+						local isPromo = (nr == 7 or nr == 0)
+						if b[fwd] == 0 then
+							if isPromo then
+								for _, pr in ipairs(promoRanks) do addPseudo(sq, fwd, pr) end
+							else
+								addPseudo(sq, fwd, 0)
+								if (turn == 1 and r == 1) or (turn == -1 and r == 6) then
+									local fwd2 = (nr + turn) * 8 + f + 1
+									if b[fwd2] == 0 then addPseudo(sq, fwd2, 0) end
+								end
+							end
+						end
+						for _, df in ipairs({ -1, 1 }) do

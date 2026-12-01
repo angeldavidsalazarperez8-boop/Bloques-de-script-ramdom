@@ -1,0 +1,288 @@
+				local undo = Engine.makeMove(clone, mv.raw)
+				local gaveCheck = Engine.inCheck(clone)
+				Engine.unmakeMove(clone, undo)
+				if gaveCheck then
+					return { move = mv, evalText = "Check+", source = "Lesson", fen = snap.fen, depth = 99, trusted = true }
+				end
+			end
+		end
+		if lessonGoal == "mate" then
+			local clone = Engine.clone(state)
+			for _, mv in ipairs(legalMoves) do
+				local undo = Engine.makeMove(clone, mv.raw)
+				local opp = Engine.inCheck(clone) and Engine.legalMoves(clone) or nil
+				Engine.unmakeMove(clone, undo)
+				if opp and #opp == 0 then
+					return { move = mv, evalText = "Mate#", source = "Lesson", fen = snap.fen, depth = 99, trusted = true }
+				end
+			end
+		end
+	end
+
+	if type(bv.stars) == "table" and next(bv.stars) ~= nil then
+		for _, mv in ipairs(legalMoves) do
+			if bv.stars[mv.to64] then
+				return { move = mv, evalText = "Star", source = "Lesson BFS", fen = snap.fen, depth = 99, trusted = true }
+			end
+		end
+		local bfsMv = bfsCdLessonMove(state, legalMoves, function(_, sq) return bv.stars[sq] == true end)
+		if bfsMv then
+			return { move = bfsMv, evalText = "Star", source = "Lesson BFS", fen = snap.fen, depth = 99, trusted = true }
+		end
+	end
+
+	if wk == 0 or bk == 0 then
+		for _, mv in ipairs(legalMoves) do
+			if (snap.board64[mv.to64] or 0) < 0 then
+				return { move = mv, evalText = "Capture", source = "Lesson", fen = snap.fen, depth = 99, trusted = true }
+			end
+		end
+		local bfsMv = bfsCdLessonMove(state, legalMoves, function(st, sq) return (st.board[sq] or 0) < 0 end)
+		if bfsMv then
+			return { move = bfsMv, evalText = "Capture", source = "Lesson BFS", fen = snap.fen, depth = 99, trusted = true }
+		end
+	end
+
+	return nil
+end
+
+local function findMateInOne(snap: StateSnapshot): NormMove?
+	local castle, epSq = Engine64.parseFenMeta(snap.fen)
+	return Engine64.findMateInOne(snap.board64, snap.turn, castle, epSq, snap.legalMoves)
+end
+
+local function localAlphaBetaFallback(snap: StateSnapshot, maxDepth: number, timeBudgetSec: number): (NormMove, number)
+	return Engine64.search(snap.board64, snap.turn, snap.fen, snap.legalMoves, maxDepth, timeBudgetSec)
+end
+
+local function guardEngineMove(snap: StateSnapshot, res: any): any
+	if not res or not res.move or #snap.legalMoves <= 1 then return res end
+	local _, wk, bk = countPiecesAndKings64(snap.board64)
+	if wk ~= 1 or bk ~= 1 then return res end
+
+	local src = tostring(res.source or "")
+	local depth = tonumber(res.depth) or 0
+	local isUncheckedBook = src:find("Masters", 1, true) ~= nil
+	local isWeakEngine = (not res.trusted) or depth < 12 or isUncheckedBook
+	if not isWeakEngine or res.isMate then return res end
+
+	local mv = res.move
+	local see = Engine64.seeMove(snap.board64, mv.from64, mv.to64, mv.promo)
+	if see > -180 then return res end
+
+	local safeMv, safeScore = Engine64.search(snap.board64, snap.turn, snap.fen, snap.legalMoves, 3, 0.28)
+	if safeMv and safeMv.uci ~= mv.uci then
+		local safeSee = Engine64.seeMove(snap.board64, safeMv.from64, safeMv.to64, safeMv.promo)
+		if safeSee > -80 and (safeSee - see) >= 150 then
+			local out = table.clone(res)
+			out.move = safeMv
+			out.source = src .. " + Guard"
+			out.evalText = res.trusted and formatCpEval(safeScore) or "Safe"
+			return out
+		end
+	end
+	return res
+end
+
+local EngineApi: any = (function()
+local function pickBestTablebaseEntry(rootCat: string?, entries: { any }): any
+	local best = entries[1]
+	if rootCat == "win" then
+		local bestDtm = math.huge
+		for _, e in ipairs(entries) do
+			if e.category == "loss" then
+				local d = math.abs(tonumber(e.dtm) or tonumber(e.dtz) or 9999)
+				if d < bestDtm then bestDtm = d; best = e end
+			end
+		end
+	elseif rootCat == "draw" then
+		for _, e in ipairs(entries) do
+			if e.category == "draw" or e.category == "cursed-win" then best = e; break end
+		end
+	elseif rootCat == "loss" then
+		local maxD = -1
+		for _, e in ipairs(entries) do
+			local d = math.abs(tonumber(e.dtm) or tonumber(e.dtz) or 0)
+			if d > maxD then maxD = d; best = e end
+		end
+	end
+	return best
+end
+
+local function queryLichessTablebase(fen: string, legalMoves: { NormMove }): any
+	local ok, data = httpRequestJson("https://tablebase.lichess.ovh/standard?fen=" .. HttpService:UrlEncode(fen), "GET", nil, 3.0)
+	if not ok or type(data.moves) ~= "table" or #data.moves == 0 then return nil end
+	local bestEntry = pickBestTablebaseEntry(data.category, data.moves)
+	local mv = resolveLegalMove(legalMoves, bestEntry.uci)
+	if not mv then return nil end
+
+	local evalStr = tostring(data.category or "tb")
+	local isMate = bestEntry.dtm ~= nil
+	if bestEntry.dtm ~= nil then
+		evalStr = "M#" .. tostring(math.abs(tonumber(bestEntry.dtm) or 0))
+	elseif bestEntry.dtz ~= nil then
+		evalStr = string.format("%s (%s)", tostring(data.category or ""), tostring(bestEntry.dtz))
+	end
+	local secondMv = data.moves[2] and resolveLegalMove(legalMoves, data.moves[2].uci) or nil
+	return { move = mv, secondMove = secondMv, evalText = evalStr, source = "Tablebase 7m", depth = 90, isMate = isMate, trusted = true }
+end
+
+local function queryLichessCloudEval(fen: string, legalMoves: { NormMove }): any
+	local ok, data = httpRequestJson("https://lichess.org/api/cloud-eval?fen=" .. HttpService:UrlEncode(fen) .. "&multiPv=5", "GET", nil, 2.5)
+	if not ok or type(data.pvs) ~= "table" or #data.pvs == 0 then return nil end
+	local pv1 = data.pvs[1]
+	if type(pv1) ~= "table" or type(pv1.moves) ~= "string" then return nil end
+	local uci1 = string.match(pv1.moves, "^(%S+)")
+	local mv = uci1 and resolveLegalMove(legalMoves, uci1)
+	if not mv then return nil end
+
+	local evalStr = "?"
+	local isMate = pv1.mate ~= nil
+	if pv1.mate ~= nil then
+		evalStr = "M#" .. tostring(pv1.mate)
+	elseif pv1.cp ~= nil then
+		evalStr = formatCpEval(tonumber(pv1.cp) or 0)
+	end
+	local secondMv = nil
+	if data.pvs[2] and type(data.pvs[2].moves) == "string" then
+		local uci2 = string.match(data.pvs[2].moves, "^(%S+)")
+		if uci2 then secondMv = resolveLegalMove(legalMoves, uci2) end
+	end
+	local d = tonumber(data.depth) or 20
+	return { move = mv, secondMove = secondMv, evalText = evalStr, source = "Lichess d" .. tostring(d), depth = d, isMate = isMate, trusted = true }
+end
+
+local function queryMoveLensApi(fen: string, depth: number, legalMoves: { NormMove }, ignoreCooldown: boolean?): any
+	if not ignoreCooldown and os.clock() < moveLensCooldownUntil then
+		return nil
+	end
+	local quality = (depth >= 15) and "max" or (depth >= 12 and "deep" or "standard")
+	local ok, data, elapsed = httpRequestJson("https://sanjaymarathi-movelens.hf.space/api/analyse", "POST", {
+		fen = fen,
+		count = 5,
+		quality = quality,
+	}, 4.0)
+	if not ok or type(data.lines) ~= "table" or #data.lines == 0 then
+		if elapsed >= 3.8 or tostring(data) == "http 503" or tostring(data) == "http 429" then
+			moveLensCooldownUntil = os.clock() + 90
+		end
+		return nil
+	end
+
+	local line1 = data.lines[1]
+	if type(line1) ~= "table" or type(line1.uci) ~= "string" then return nil end
+	local mv = resolveLegalMove(legalMoves, line1.uci)
+	if not mv then return nil end
+
+	local secondMv = nil
+	if data.lines[2] and type(data.lines[2].uci) == "string" then
+		secondMv = resolveLegalMove(legalMoves, data.lines[2].uci)
+	end
+
+	local evTbl = line1.eval or data.eval or {}
+	local isMate = evTbl.mate ~= nil
+	local evalStr = "?"
+	if evTbl.mate ~= nil then
+		evalStr = "M#" .. tostring(evTbl.mate)
+	elseif type(evTbl.text) == "string" and #evTbl.text > 0 then
+		evalStr = evTbl.text
+	elseif evTbl.cp ~= nil then
+		evalStr = formatCpEval(tonumber(evTbl.cp) or 0)
+	end
+	local d = tonumber(line1.depth) or 14
+	return { move = mv, secondMove = secondMv, evalText = evalStr, source = "MoveLens SF19 d" .. tostring(d), depth = d, isMate = isMate, priority = 2, trusted = true }
+end
+
+local function queryStockfishOnline(fen: string, depth: number, legalMoves: { NormMove }): any
+	local d = math.clamp(math.floor(depth), 8, 15)
+	local ok, data = httpRequestJson("https://stockfish.online/api/s/v2.php?fen=" .. HttpService:UrlEncode(fen) .. "&depth=" .. tostring(d), "GET", nil, 4.0)
+	if not ok or data.success ~= true or type(data.bestmove) ~= "string" then return nil end
+	local uci = string.match(data.bestmove, "bestmove%s+(%S+)")
+	if not uci or uci == "(none)" then return nil end
+	local mv = resolveLegalMove(legalMoves, uci)
+	if not mv then return nil end
+
+	local isMate = data.mate ~= nil
+	local evalStr = "?"
+	if data.mate ~= nil then
+		evalStr = "M#" .. tostring(data.mate)
+	elseif data.evaluation ~= nil then
+		local ev = tonumber(data.evaluation)
+		evalStr = ev and ((ev >= 0) and string.format("+%.2f", ev) or string.format("%.2f", ev)) or tostring(data.evaluation)
+	end
+	return { move = mv, evalText = evalStr, source = "Stockfish.online d" .. tostring(d), depth = d, isMate = isMate, priority = 1, trusted = true }
+end
+
+local function queryChessDB(fen: string, turn: number, legalMoves: { NormMove }): any
+	local ok, data = httpRequestJson("https://www.chessdb.cn/cdb.php?action=queryall&board=" .. HttpService:UrlEncode(fen) .. "&json=1", "GET", nil, 2.5)
+	if not ok or data.status ~= "ok" or type(data.moves) ~= "table" or #data.moves == 0 then return nil end
+
+	local top = data.moves[1]
+	if type(top) ~= "table" or type(top.uci) ~= "string" then return nil end
+	local rank = tonumber(top.rank) or 0
+	local note = tostring(top.note or "")
+	if rank < 2 and string.sub(note, 1, 1) ~= "!" then
+		return nil
+	end
+
+	local mv = resolveLegalMove(legalMoves, top.uci)
+	if not mv then return nil end
+
+	local secondMv = nil
+	local m2 = data.moves[2]
+	if type(m2) == "table" and type(m2.uci) == "string" and (tonumber(m2.rank) or 0) >= 1 then
+		secondMv = resolveLegalMove(legalMoves, m2.uci)
+	end
+
+	local score = tonumber(top.score)
+	local evalStr = "?"
+	local isMate = false
+	if score then
+		if math.abs(score) >= 24000 then
+			isMate = true
+			evalStr = score > 0 and "Win" or "Loss"
+		else
+			evalStr = formatCpEval(score * turn)
+		end
+	end
+	return { move = mv, secondMove = secondMv, evalText = evalStr, source = "ChessDB !", depth = 25, isMate = isMate, trusted = true }
+end
+
+local function queryChessApiCom(fen: string, depth: number, legalMoves: { NormMove }, ignoreCooldown: boolean?): any
+	if not ignoreCooldown and os.clock() < chessApiCooldownUntil then
+		return nil
+	end
+	local d = math.clamp(math.floor(depth), 8, 18)
+
+	local ok, data, elapsed = httpRequestJson("https://chess-api.com/v1", "POST", {
+		fen = fen,
+		depth = d,
+		maxThinkingTime = 100,
+		variants = 2,
+	}, ignoreCooldown and 5.5 or 3.5)
+	if not ok then
+		if elapsed >= 3.2 then
+			chessApiCooldownUntil = os.clock() + 180
+		end
+		return nil
+	end
+	local uci = (type(data.move) == "string" and data.move)
+		or (type(data.from) == "string" and type(data.to) == "string" and (data.from .. data.to .. tostring(data.promotion or "")) or nil)
+	local mv = uci and resolveLegalMove(legalMoves, uci)
+	if not mv then return nil end
+
+	local isMate = data.mate ~= nil
+	local evalStr = "?"
+	if data.mate ~= nil then
+		evalStr = "M#" .. tostring(data.mate)
+	elseif data.eval ~= nil then
+		local ev = tonumber(data.eval)
+		evalStr = ev and ((ev >= 0) and string.format("+%.2f", ev) or string.format("%.2f", ev)) or tostring(data.eval)
+	end
+	local rd = tonumber(data.depth) or d
+	return { move = mv, evalText = evalStr, source = "ChessAPI d" .. tostring(rd), depth = rd, isMate = isMate, trusted = true }
+end
+
+local function queryLichessMasters(fen: string, legalMoves: { NormMove }): any
+	local ok, data = httpRequestJson("https://explorer.lichess.ovh/masters?fen=" .. HttpService:UrlEncode(fen) .. "&topGames=0&recentGames=0", "GET", nil, 2.5)
+	if not ok or type(data.moves) ~= "table" or #data.moves == 0 then return nil end

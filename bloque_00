@@ -1,0 +1,288 @@
+--!strict
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local HttpService = game:GetService("HttpService")
+local UserInputService = game:GetService("UserInputService")
+
+local lp = Players.LocalPlayer
+local ChessFolder = ReplicatedStorage:FindFirstChild("Chess")
+local ChessSharedFolder = ReplicatedStorage:FindFirstChild("ChessShared")
+local ChessRemotesFolder = ReplicatedStorage:FindFirstChild("ChessRemotes")
+local CkConnectionsFolder = ReplicatedStorage:FindFirstChild("Connections")
+local CkModulesFolder = ReplicatedStorage:FindFirstChild("Modules")
+
+local IS_ROCHESS = ReplicatedStorage:FindFirstChild("ChessClient") ~= nil
+	and ReplicatedStorage.ChessClient:FindFirstChild("App") ~= nil
+local IS_CHESSBLOX = (not IS_ROCHESS)
+	and ChessSharedFolder ~= nil
+	and ChessRemotesFolder ~= nil
+	and ChessSharedFolder:FindFirstChild("ChessEngine") ~= nil
+local IS_CHESS_COOKIE = (not IS_ROCHESS)
+	and (not IS_CHESSBLOX)
+	and CkConnectionsFolder ~= nil
+	and CkModulesFolder ~= nil
+	and CkModulesFolder:FindFirstChild("Board") ~= nil
+local IS_CHESSDUELS = (not IS_ROCHESS) and (not IS_CHESSBLOX) and (not IS_CHESS_COOKIE)
+
+local GAME_KEY = IS_ROCHESS and "rochess" or (IS_CHESSBLOX and "chessblox" or (IS_CHESS_COOKIE and "chesscookie" or "chessduels"))
+local GAME_TITLE = IS_ROCHESS and "RoChess" or (IS_CHESSBLOX and "ChessBlox" or (IS_CHESS_COOKIE and "CHESS!" or "ChessDuels"))
+
+local Engine: any = nil
+
+local env = (type(getgenv) == "function" and getgenv()) or _G
+if type(env.SonChessCleanup) == "function" then
+	pcall(env.SonChessCleanup)
+end
+
+local App: any = nil
+local RoConfig: any = nil
+local RoCosmetics: any = nil
+local RoBoardView: any = nil
+
+local CdBot: any = nil
+local CdProgression: any = nil
+local CdLessons: any = nil
+local CdCosmetics: any = nil
+local CdTheme: any = nil
+local CdBoardView: any = nil
+local CdCollection: any = nil
+local CdAction: any = nil
+
+local CbEngine: any = nil
+local CbPieceSkins: any = nil
+local CbChairs: any = nil
+local CbShop: any = nil
+local CbPerks: any = nil
+local CbTimeControls: any = nil
+local CbPuzzles: any = nil
+local CbRemotes: any = nil
+
+local CK: any = { lastScan = 0 }
+
+if IS_ROCHESS then
+	local rc = ReplicatedStorage:WaitForChild("ChessClient")
+	Engine = require((ChessFolder or ReplicatedStorage:WaitForChild("Chess")):WaitForChild("Engine"))
+	App = require(rc:WaitForChild("App"))
+	RoConfig = require((ChessFolder :: Instance):WaitForChild("Config"))
+	RoCosmetics = require((ChessFolder :: Instance):WaitForChild("Cosmetics"))
+	RoBoardView = require(rc:WaitForChild("BoardView"))
+elseif IS_CHESSBLOX then
+	CbEngine = require((ChessSharedFolder :: Instance):WaitForChild("ChessEngine"))
+	CbPieceSkins = require((ChessSharedFolder :: Instance):WaitForChild("PieceSkins"))
+	CbChairs = require((ChessSharedFolder :: Instance):WaitForChild("Chairs"))
+	CbShop = require((ChessSharedFolder :: Instance):WaitForChild("Shop"))
+	CbPerks = require((ChessSharedFolder :: Instance):WaitForChild("Perks"))
+	CbTimeControls = require((ChessSharedFolder :: Instance):WaitForChild("TimeControls"))
+	CbPuzzles = require((ChessSharedFolder :: Instance):WaitForChild("Puzzles"))
+	CbRemotes = ChessRemotesFolder
+elseif IS_CHESS_COOKIE then
+	CK.connections = CkConnectionsFolder
+	CK.boardMod = require((CkModulesFolder :: Instance):WaitForChild("Board"))
+	CK.assets = ReplicatedStorage:WaitForChild("Assets")
+else
+	local ps = lp:FindFirstChildOfClass("PlayerScripts") or lp:FindFirstChild("PlayerScripts") or lp:WaitForChild("PlayerScripts", 15)
+	local cc = (ps :: Instance):WaitForChild("ChessClient")
+	Engine = require((ChessFolder or ReplicatedStorage:WaitForChild("Chess")):WaitForChild("Engine"))
+	CdBot = require((ChessFolder :: Instance):WaitForChild("Bot"))
+	CdProgression = require((ChessFolder :: Instance):WaitForChild("Progression"))
+	CdLessons = require((ChessFolder :: Instance):WaitForChild("Lessons"))
+	CdCosmetics = require((ChessFolder :: Instance):WaitForChild("Cosmetics"))
+	CdTheme = require((ChessFolder :: Instance):WaitForChild("Theme"))
+	CdBoardView = require(cc:WaitForChild("BoardView"))
+	CdCollection = require(cc:WaitForChild("Collection"))
+	CdAction = ReplicatedStorage:WaitForChild("ChessRemotes"):WaitForChild("Action")
+end
+
+local CFG = {
+	HintEnabled = true,
+	LiveHint = true,
+	ShowTop2Arrow = false,
+	NotifyHints = false,
+
+	AutoPlayEnabled = false,
+	ApiProvider = "Auto (Max All)",
+	Depth = 18,
+	StrictEngine = true,
+	MoveDelay = 0.4,
+	HumanJitter = 0.1,
+	PuzzleDelay = 0.35,
+
+	QuestMatchMode = "Bot (Fast)",
+	AutoQuestRunning = false,
+	QuickFarmTarget = IS_ROCHESS and "Ranked 3+0 (Blitz)" or (IS_CHESSBLOX and "Bot Match (Auto)" or (IS_CHESS_COOKIE and "Bot Match (Solaris)" or "Ranked Blitz")),
+	QuickFarmRunning = false,
+	AutoPuzzleRunning = false,
+	AutoMatchRunning = false,
+	AutoLessonRunning = false,
+	MatchDelay = 1.8,
+
+	HideName = true,
+	HintColor = Color3.fromRGB(255, 145, 0),
+	FromColor = Color3.fromRGB(52, 211, 153),
+	ToColor = Color3.fromRGB(255, 145, 0),
+	Top2Color = Color3.fromRGB(56, 189, 248),
+	DisplayName = "SonHub Hidden",
+}
+
+local alive = true
+local connections: { RBXScriptConnection } = {}
+local nameShieldConns: { RBXScriptConnection } = {}
+local hintResizeConn: RBXScriptConnection? = nil
+
+local BoardViewInstance: any = nil
+local GameCtx: any = nil
+local PuzzleViewInst: any = nil
+local GameViewInst: any = nil
+local LessonViewInst: any = nil
+local lastGcScanAt = 0
+
+local CbTablesMap: any = nil
+local CbClientG: any = nil
+local CbMySeat: any = nil
+local CbRenderFn: any = nil
+local CbBoard2DApi: BindableFunction? = nil
+local CbPuzzleStartMode: any = nil
+local CbPuzzleSubmit: any = nil
+local CbPuzzleState: any = nil
+local CbShopRefreshFn: any = nil
+local Cb3DHintFolder: Folder? = nil
+local lastCbScanAt = 0
+local cbCache: { [string]: any } = {}
+
+local hintGui: Frame? = nil
+local currentHintResult: any = nil
+
+local evalCache: { [string]: any } = {}
+local cacheOrder: { string } = {}
+local pendingByFen: { [string]: { done: boolean, result: any } } = {}
+local moveLensCooldownUntil = 0
+local chessApiCooldownUntil = 0
+
+local requestSeq = 0
+local syncSeq = 0
+local lastBoardKey: string? = nil
+local lastHintFen: string? = nil
+local lastAutoFen: string? = nil
+local inFlightAutoFen: string? = nil
+local inFlightHintFen: string? = nil
+local puzzlesSolvedInSession = 0
+
+local Window: any = nil
+local HintStatusPara: any = nil
+local QuestGoalsPara: any = nil
+local QuestStatusPara: any = nil
+local AutoPlayToggleCtrl: any = nil
+local AutoQuestToggleCtrl: any = nil
+local QuickFarmToggleCtrl: any = nil
+local paraCache: { [any]: string } = {}
+
+local PIECE_CODES = { [1] = "P", [2] = "N", [3] = "B", [4] = "R", [5] = "Q", [6] = "K" }
+local PIECE_VALUES = { [1] = 100, [2] = 320, [3] = 330, [4] = 500, [5] = 900, [6] = 20000 }
+local PROMO_TO_ID = { n = 2, b = 3, r = 4, q = 5 }
+local ID_TO_PROMO = { [2] = "N", [3] = "B", [4] = "R", [5] = "Q" }
+
+local ALLOWED_ROCHESS_KINDS: { [string]: boolean } = {
+	online = true,
+	bot = true,
+	puzzle = true,
+	rush = true,
+}
+
+local PST_KNIGHT = {
+	-50,-40,-30,-30,-30,-30,-40,-50, -40,-20,  0,  0,  0,  0,-20,-40,
+	-30,  0, 10, 15, 15, 10,  0,-30, -30,  5, 15, 20, 20, 15,  5,-30,
+	-30,  0, 15, 20, 20, 15,  0,-30, -30,  5, 10, 15, 15, 10,  5,-30,
+	-40,-20,  0,  5,  5,  0,-20,-40, -50,-40,-30,-30,-30,-30,-40,-50,
+}
+
+local PST_PAWN = {
+	 0,  0,  0,  0,  0,  0,  0,  0,  50, 50, 50, 50, 50, 50, 50, 50,
+	10, 10, 20, 30, 30, 20, 10, 10,   5,  5, 10, 25, 25, 10,  5,  5,
+	 0,  0,  0, 20, 20,  0,  0,  0,   5, -5,-10,  0,  0,-10, -5,  5,
+	 5, 10, 10,-20,-20, 10, 10,  5,   0,  0,  0,  0,  0,  0,  0,  0,
+}
+
+local httpRequest = (function()
+	for _, fn in ipairs({
+		env.request,
+		request,
+		http_request,
+		type(syn) == "table" and syn.request or nil,
+		type(http) == "table" and http.request or nil,
+	}) do
+		if type(fn) == "function" then
+			return fn
+		end
+	end
+	return nil
+end)()
+
+local setIdentityFn = env.setthreadidentity or setthreadidentity or env.setidentity or setidentity
+local getUpvaluesFn = env.getupvalues or getupvalues or (type(debug) == "table" and debug.getupvalues or nil)
+local getConnectionsFn = env.getconnections or getconnections
+local fireSignalFn = env.firesignal or firesignal
+local hookMetamethodFn = env.hookmetamethod or hookmetamethod
+local newCClosureFn = env.newcclosure or newcclosure
+local checkCallerFn = env.checkcaller or checkcaller
+local getNamecallMethodFn = env.getnamecallmethod or getnamecallmethod
+local writeFileFn = env.writefile or writefile
+local readFileFn = env.readfile or readfile
+local isFileFn = env.isfile or isfile
+local queueOnTeleportFn = env.queue_on_teleport or queue_on_teleport or env.queueonteleport or queueonteleport
+	or (type(syn) == "table" and syn.queue_on_teleport or nil)
+
+local function elevateIdentity()
+	if type(setIdentityFn) == "function" then
+		pcall(setIdentityFn, 8)
+	end
+end
+
+local function httpRequestJson(url: string, method: string?, bodyTable: any?, timeoutSec: number?): (boolean, any, number)
+	if not httpRequest then
+		return false, "no http", 0
+	end
+	local reqMethod = method or "GET"
+	local reqData: { [string]: any } = {
+		Url = url,
+		Method = reqMethod,
+		Headers = {
+			["Accept"] = "application/json",
+			["User-Agent"] = "SonChess/6.2",
+		},
+	}
+	if bodyTable ~= nil then
+		reqData.Headers["Content-Type"] = "application/json"
+		reqData.Body = HttpService:JSONEncode(bodyTable)
+	end
+
+	local t0 = os.clock()
+	local done = false
+	local okReq, resData: any = false, nil
+
+	task.spawn(function()
+		local ok, res = pcall(httpRequest, reqData)
+		okReq = ok
+		resData = res
+		done = true
+	end)
+
+	local limit = timeoutSec or 4.5
+	local deadline = t0 + limit
+	while not done and alive and os.clock() < deadline do
+		task.wait(0.045)
+	end
+	local elapsed = os.clock() - t0
+	if not done then
+		return false, "timeout", elapsed
+	end
+	if not okReq or type(resData) ~= "table" then
+		return false, "req failed", elapsed
+	end
+	local status = tonumber(resData.StatusCode or resData.Status or resData.status_code or resData.status) or 0
+	local body = resData.Body or resData.body
+	if status ~= 200 or type(body) ~= "string" or #body == 0 then
+		return false, "http " .. tostring(status), elapsed
+	end
+	local decOk, data = pcall(HttpService.JSONDecode, HttpService, body)
+	if not decOk or type(data) ~= "table" then

@@ -1,0 +1,288 @@
+				Content = label .. " | " .. tostring(res.evalText) .. " (" .. tostring(res.source) .. ")",
+				Duration = 2.5,
+				Type = res.trusted == false and "Warning" or "Info",
+			})
+		end
+	end)
+end
+
+local autoRunning = false
+local lastAutoBoardKey: string? = nil
+
+local function stepAutoPlay()
+	if not CFG.AutoPlayEnabled or not alive then return end
+	if not isMyTurn() then
+		lastAutoBoardKey = nil
+		if hintGui or Cb3DHintFolder then clearHint() end
+		return
+	end
+
+	local preKey = getActiveBoardKey()
+	if preKey and preKey == lastAutoBoardKey then return end
+
+	local snap = getStateSnapshot()
+	if not snap or #snap.legalMoves == 0 then return end
+
+	local fen = snap.fen
+	if fen and (fen == lastAutoFen or fen == inFlightAutoFen) then
+		lastAutoBoardKey = preKey
+		return
+	end
+
+	inFlightAutoFen = fen
+	updatePara(HintStatusPara, "Thinking (" .. CFG.ApiProvider .. ")...")
+
+	local res = solveBestMove(snap)
+
+	if res and res.trusted == false and CFG.StrictEngine and CFG.ApiProvider ~= "Offline AlphaBeta" and httpRequest and isMyTurn() then
+		local mode = getCurrentMode()
+		if mode == "game" or mode == "online" or mode == "bot" then
+			for _, waitRetry in ipairs({ 0.4, 0.7 }) do
+				if not alive or not CFG.AutoPlayEnabled or not isMyTurn() then break end
+				updatePara(HintStatusPara, "Retrying Engine API...")
+				task.wait(waitRetry)
+				if isMyTurn() and getActiveBoardKey() == preKey then
+					local retry = solveBestMove(snap)
+					if retry and retry.trusted then
+						res = retry
+						break
+					end
+				else
+					break
+				end
+			end
+		end
+	end
+
+	if inFlightAutoFen == fen then inFlightAutoFen = nil end
+	if not alive or not CFG.AutoPlayEnabled or not isMyTurn() or not res or not res.move then return end
+
+	if CFG.HintEnabled then drawHint(res, snap) end
+	local label = formatMoveLabel(snap, res.move)
+	updatePara(HintStatusPara, string.format("%s | %s (%s)", label, tostring(res.evalText or "?"), tostring(res.source or "?")))
+
+	local modeNow = getCurrentMode()
+	local waitSec = (modeNow == "puzzle" or modeNow == "rush") and CFG.PuzzleDelay or CFG.MoveDelay
+	if (modeNow == "game" or modeNow == "online" or modeNow == "bot") and CFG.HumanJitter > 0 then
+		waitSec += math.random() * CFG.HumanJitter
+	end
+	if waitSec > 0 then task.wait(waitSec) end
+
+	if not alive or not CFG.AutoPlayEnabled or not isMyTurn() then return end
+	if preKey and getActiveBoardKey() ~= preKey then return end
+
+	lastAutoBoardKey = preKey
+	lastAutoFen = fen
+	lastHintFen = fen
+	executeMoveOnBoard(snap, res.move)
+end
+
+local function startAuto()
+	if autoRunning then return end
+	autoRunning = true
+	task.spawn(function()
+		elevateIdentity()
+		while alive and CFG.AutoPlayEnabled do
+			local ok, err = pcall(stepAutoPlay)
+			if not ok then updatePara(HintStatusPara, "Err: " .. tostring(err)) end
+			task.wait(0.18)
+		end
+		autoRunning = false
+	end)
+end
+
+local function ensureAutoPlay(state: boolean)
+	if CFG.AutoPlayEnabled == state then return end
+	if AutoPlayToggleCtrl and type(AutoPlayToggleCtrl.Set) == "function" then
+		elevateIdentity()
+		pcall(AutoPlayToggleCtrl.Set, AutoPlayToggleCtrl, state)
+	else
+		CFG.AutoPlayEnabled = state
+		if state then startAuto() end
+	end
+end
+
+local stopAllAutomation, startSmartAutoQuest, startQuickFarm = (function()
+
+local function getCdGoalRemaining(goalId: string): number
+	local gList = GameCtx and GameCtx.profile and GameCtx.profile.progress and GameCtx.profile.progress.goals or {}
+	for _, g in ipairs(gList) do
+		if g.id == goalId then
+			if g.done then return 0 end
+			local meta = CdProgression and CdProgression.goal(goalId)
+			local target = meta and meta.target or 1
+			return math.max(1, target - (tonumber(g.progress) or 0))
+		end
+	end
+	return 0
+end
+
+local function isNamedGuiVisible(root: Instance?, nameSet: { [string]: boolean }): boolean
+	if typeof(root) ~= "Instance" then return false end
+	for _, obj in ipairs(root:GetDescendants()) do
+		if nameSet[obj.Name] and obj:IsA("GuiObject") and isGuiActuallyVisible(obj) then
+			return true
+		end
+	end
+	return false
+end
+
+local function runAutoPuzzle(mode: string, targetCount: number, questGoalId: string?)
+	if CFG.AutoPuzzleRunning then return end
+	CFG.AutoPuzzleRunning = true
+	puzzlesSolvedInSession = 0
+
+	task.spawn(function()
+		elevateIdentity()
+		scanControllers(true)
+
+		if IS_ROCHESS then
+			if mode == "rush" and getCurrentMode() ~= "rush" then
+				pcall(App.openRush); task.wait(0.8)
+			elseif mode ~= "rush" and getCurrentMode() ~= "puzzle" then
+				pcall(App.openPuzzles); task.wait(0.8)
+			end
+
+			local lastSolvedKey: any = nil
+			while alive and CFG.AutoPuzzleRunning do
+				local curMode = getCurrentMode()
+				if curMode == "puzzle" or curMode == "rush" then
+					local s = App.session
+					local pz = s and s.pz
+					if isMyTurn() then
+						local snap = getStateSnapshot()
+						if snap then
+							local res = tryGetPuzzleSolution(snap) or solveBestMove(snap)
+							if res and res.move and isMyTurn() then
+								local nowSnap = getStateSnapshot()
+								local mv = nowSnap and resolveLegalMove(nowSnap.legalMoves, res.move.uci)
+								if mv and nowSnap then
+									if CFG.HintEnabled then drawHint(res, nowSnap) end
+									executeMoveOnBoard(nowSnap, mv)
+									updatePara(QuestStatusPara, string.format("Puzzle (%s): %d solved", mode, puzzlesSolvedInSession))
+									task.wait(math.max(0.2, CFG.PuzzleDelay))
+								end
+							end
+						end
+					elseif s and s.over and pz then
+						local pKey = (pz.data and pz.data.id) or pz.fen or tostring(s.id)
+						if lastSolvedKey ~= pKey then
+							lastSolvedKey = pKey
+							puzzlesSolvedInSession += 1
+							refreshGoalsUI()
+						end
+						if targetCount > 0 and puzzlesSolvedInSession >= targetCount then
+							updatePara(QuestStatusPara, string.format("Puzzle done (%d/%d).", puzzlesSolvedInSession, targetCount))
+							break
+						end
+						task.wait(0.45)
+						local pageFrame = (curMode == "rush") and (App.pages.rush and App.pages.rush.frame) or (App.pages.puzzles and App.pages.puzzles.frame)
+						clickUiButton(pageFrame, { "Next", "Play Again", "Start" })
+						task.wait(0.7)
+					end
+				else
+					if mode == "rush" then pcall(App.openRush) else pcall(App.openPuzzles) end
+					task.wait(0.8)
+				end
+				task.wait(0.18)
+			end
+		elseif IS_CHESSBLOX then
+			local lastSolvedFen: string? = nil
+			while alive and CFG.AutoPuzzleRunning do
+				scanCbControllers(false)
+				if not isCbPuzzleActive() then
+					if type(CbPuzzleStartMode) == "function" then
+						updatePara(QuestStatusPara, "Opening PuzzleHub (" .. mode .. ")...")
+						pcall(CbPuzzleStartMode, mode == "rush" and "rush" or "rated")
+						task.wait(1.0)
+					else
+						local pg = lp:FindFirstChild("PlayerGui")
+						local ph = pg and pg:FindFirstChild("PuzzleHub")
+						if ph and ph:IsA("ScreenGui") then
+							ph.Enabled = true
+							clickUiButton(ph, { mode == "rush" and "PUZZLE RUSH" or "SOLVE", "Rated", "Rush" })
+						end
+						task.wait(1.0)
+					end
+				elseif isMyTurn() then
+					local snap = getStateSnapshot()
+					if snap then
+						local res = tryGetPuzzleSolution(snap) or solveBestMove(snap)
+						if res and res.move and isMyTurn() then
+							local nowSnap = getStateSnapshot()
+							local mv = nowSnap and resolveLegalMove(nowSnap.legalMoves, res.move.uci)
+							if mv and nowSnap then
+								if CFG.HintEnabled then drawHint(res, nowSnap) end
+								executeMoveOnBoard(nowSnap, mv)
+								local countShown = (mode == "rush" and tonumber(CbPuzzleState and CbPuzzleState.score)) or puzzlesSolvedInSession
+								updatePara(QuestStatusPara, string.format("Puzzle (%s): %d solved", mode, countShown))
+								task.wait(math.max(0.25, CFG.PuzzleDelay))
+							end
+						end
+					end
+				elseif type(CbPuzzleState) == "table" and (CbPuzzleState.solved or CbPuzzleState.done) then
+					local pKey = tostring(CbPuzzleState.fen or os.clock())
+					if lastSolvedFen ~= pKey then
+						lastSolvedFen = pKey
+						puzzlesSolvedInSession += 1
+						refreshGoalsUI()
+					end
+					if targetCount > 0 and puzzlesSolvedInSession >= targetCount then
+						updatePara(QuestStatusPara, string.format("Puzzle done (%d/%d).", puzzlesSolvedInSession, targetCount))
+						break
+					end
+					task.wait(0.55)
+					local pg = lp:FindFirstChild("PlayerGui")
+					local ph = pg and pg:FindFirstChild("PuzzleHub")
+					clickUiButton(ph, { "NEXT", "Next", "NEXT PUZZLE", "PLAY AGAIN", "Play Again", "RETRY" })
+					task.wait(0.75)
+				end
+				task.wait(0.2)
+			end
+		else
+			if not GameCtx or not PuzzleViewInst then
+				CFG.AutoPuzzleRunning = false
+				return
+			end
+			if getCurrentMode() ~= "puzzle" then
+				pcall(GameCtx.startPuzzles, mode); task.wait(0.9)
+			end
+			local lastSolvedId: any = nil
+			while alive and CFG.AutoPuzzleRunning do
+				scanControllers(false)
+				if questGoalId and getCdGoalRemaining(questGoalId) <= 0 then
+					updatePara(QuestStatusPara, "Puzzle goal completed.")
+					pcall(PuzzleViewInst.exit)
+					break
+				end
+				if getCurrentMode() ~= "puzzle" then
+					if mode == "daily" and puzzlesSolvedInSession >= 1 then break end
+					pcall(GameCtx.startPuzzles, mode); task.wait(0.8)
+				else
+					local rushScore: number? = nil
+					if mode == "rush" and type(PuzzleViewInst.endRush) == "function" and type(getUpvaluesFn) == "function" then
+						local rOk, rUps = pcall(getUpvaluesFn, PuzzleViewInst.endRush)
+						if rOk and type(rUps) == "table" then
+							for _, v in pairs(rUps) do
+								if type(v) == "table" and type(v.score) == "number" and type(v.lives) == "number" then
+									rushScore = v.score; break
+								end
+							end
+						end
+					end
+					if mode == "rush" and rushScore and targetCount > 0 and rushScore >= targetCount then
+						puzzlesSolvedInSession = rushScore
+						updatePara(QuestStatusPara, string.format("Rush target reached (%d/%d), submitting...", rushScore, targetCount))
+						task.wait(0.25)
+						pcall(PuzzleViewInst.endRush)
+						task.wait(0.9)
+						pcall(PuzzleViewInst.exit)
+						refreshGoalsUI()
+						break
+					end
+					if isMyTurn() then
+						local snap = getStateSnapshot()
+						if snap then
+							local res = tryGetPuzzleSolution(snap) or solveBestMove(snap)
+							if res and res.move and isMyTurn() then
+								local nowSnap = getStateSnapshot()

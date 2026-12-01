@@ -1,0 +1,288 @@
+								local mv = nowSnap and resolveLegalMove(nowSnap.legalMoves, res.move.uci)
+								if mv and nowSnap then
+									if CFG.HintEnabled then drawHint(res, nowSnap) end
+									executeMoveOnBoard(nowSnap, mv)
+									local shownCount = (mode == "rush" and rushScore) or puzzlesSolvedInSession
+									updatePara(QuestStatusPara, string.format("Puzzle (%s): %d solved", mode, shownCount))
+									task.wait(math.max(0.2, CFG.PuzzleDelay))
+								end
+							end
+						end
+					elseif BoardViewInstance and type(BoardViewInstance.legal) == "table" and #BoardViewInstance.legal == 0 then
+						local frame = PuzzleViewInst.frame
+						local nextReady = isNamedGuiVisible(frame, { Next = true })
+						if not nextReady and typeof(frame) == "Instance" then
+							for _, obj in ipairs(frame:GetDescendants()) do
+								if (obj:IsA("TextButton") or obj:IsA("TextLabel"))
+									and (obj.Text == "Next Puzzle" or obj.Text == "Back" or obj.Text == "Play Again")
+									and isGuiActuallyVisible(obj)
+								then
+									nextReady = true; break
+								end
+							end
+						end
+						if nextReady then
+							local pObj = getCdPuzzleState()
+							local pId = (pObj and pObj.id) or (currentHintResult and currentHintResult.fen) or os.clock()
+							if mode == "rush" then
+								updatePara(QuestStatusPara, "Rush ended early, retrying...")
+								task.wait(0.6)
+								pcall(PuzzleViewInst.next)
+								task.wait(0.7)
+							else
+								if lastSolvedId ~= pId then
+									lastSolvedId = pId
+									puzzlesSolvedInSession += 1
+									refreshGoalsUI()
+								end
+								if mode == "daily" then
+									task.wait(0.85)
+									pcall(PuzzleViewInst.exit)
+									refreshGoalsUI()
+									break
+								elseif targetCount > 0 and puzzlesSolvedInSession >= targetCount then
+									task.wait(0.6)
+									pcall(PuzzleViewInst.exit)
+									refreshGoalsUI()
+									break
+								else
+									task.wait(0.4)
+									pcall(PuzzleViewInst.next)
+									task.wait(0.65)
+								end
+							end
+						end
+					end
+				end
+				task.wait(0.18)
+			end
+		end
+
+		CFG.AutoPuzzleRunning = false
+	end)
+end
+
+local function runAutoLessonOnce(): boolean
+	if not IS_CHESSDUELS or CFG.AutoLessonRunning then return false end
+	CFG.AutoLessonRunning = true
+	updatePara(QuestStatusPara, "Completing 1 lesson...")
+	scanControllers(true)
+	if not GameCtx then CFG.AutoLessonRunning = false; return false end
+
+	local targetIdx = 1
+	local doneMap = GameCtx.profile and GameCtx.profile.lessons or {}
+	for idx, lesson in ipairs(CdLessons) do
+		if not doneMap[lesson.id] then targetIdx = idx; break end
+	end
+	local targetId = CdLessons[targetIdx] and CdLessons[targetIdx].id or nil
+	local wasDone = targetId and doneMap[targetId] == true or false
+
+	pcall(GameCtx.startLesson, targetIdx)
+	task.wait(0.85)
+
+	local idleTicks = 0
+	local completed = false
+	while alive and CFG.AutoLessonRunning do
+		scanControllers(false)
+		if getCurrentMode() ~= "lesson" then break end
+		if isMyTurn() then
+			idleTicks = 0
+			local snap = getStateSnapshot()
+			if snap then
+				local res = trySolveLesson(snap) or solveBestMove(snap)
+				if res and res.move then
+					local nowSnap = getStateSnapshot()
+					local mv = nowSnap and resolveLegalMove(nowSnap.legalMoves, res.move.uci)
+					if mv and nowSnap then
+						if CFG.HintEnabled then drawHint(res, nowSnap) end
+						executeMoveOnBoard(nowSnap, mv)
+						task.wait(0.32)
+					end
+				end
+			end
+		else
+			local frame = LessonViewInst and LessonViewInst.frame
+			local finished = isNamedGuiVisible(frame, { NextLesson = true })
+			if not finished and targetId and not wasDone and GameCtx.profile and GameCtx.profile.lessons and GameCtx.profile.lessons[targetId] then
+				finished = true
+			end
+			if not finished and typeof(frame) == "Instance" then
+				for _, obj in ipairs(frame:GetDescendants()) do
+					if obj:IsA("TextLabel") and obj.Text:find("Lesson complete!") and isGuiActuallyVisible(obj) then
+						finished = true; break
+					end
+				end
+			end
+			if finished then
+				completed = true
+				updatePara(QuestStatusPara, "Lesson completed, syncing...")
+				task.wait(0.95)
+				pcall(GameCtx.setMode, "home", "play")
+				break
+			end
+			idleTicks += 1
+			if idleTicks > 45 then
+				pcall(GameCtx.setMode, "home", "play")
+				break
+			end
+		end
+		task.wait(0.2)
+	end
+
+	CFG.AutoLessonRunning = false
+	refreshGoalsUI()
+	return completed
+end
+
+local lastQueueTick = 0
+local queueSinceAt = 0
+
+local function isCdQueueBanned(): (boolean, number)
+	if not IS_CHESSDUELS or not GameCtx or type(GameCtx.profile) ~= "table" then return false, 0 end
+	local ban = tonumber(GameCtx.profile.queueBan) or 0
+	if ban > 0 then
+		return true, math.ceil(ban)
+	end
+	return false, 0
+end
+
+local function ensureCdHomeForSwitch()
+	if not IS_CHESSDUELS or not GameCtx then return end
+
+	local mode = getCurrentMode()
+	if mode == "home" then return end
+	if mode == "puzzle" and PuzzleViewInst and type(PuzzleViewInst.exit) == "function" then
+		pcall(PuzzleViewInst.exit)
+		task.wait(0.4)
+	elseif mode == "queue" then
+		CdAction:FireServer("cancelQueue")
+		pcall(GameCtx.setMode, "home", "play")
+		task.wait(0.4)
+	elseif mode == "lesson" or mode == "practice" then
+		pcall(GameCtx.setMode, "home", "play")
+		task.wait(0.4)
+	elseif mode == "game" then
+		local curGame = GameViewInst and type(GameViewInst.current) == "function" and GameViewInst.current() or nil
+		if not curGame or curGame.over or curGame.past or curGame.you == 0 then
+			CdAction:FireServer("lobby")
+			pcall(GameCtx.setMode, "home", "play")
+			task.wait(0.5)
+		end
+	end
+end
+
+local function startMatchTarget(target: string)
+	if os.clock() - lastQueueTick < 2.4 then return end
+	lastQueueTick = os.clock()
+	scanControllers(false)
+
+	if IS_ROCHESS then
+		if not App then return end
+		if string.sub(target, 1, 4) == "bot:" then
+			pcall(App.startBotGame, string.sub(target, 5), "white")
+		elseif not App.searching and not App.joining then
+			pcall(App.startSearch, target)
+		end
+		return
+	end
+
+	if IS_CHESSBLOX then
+		local pg = lp:FindFirstChild("PlayerGui")
+		local tbl = getCbActiveTable()
+		if target == "cb:ranked" then
+			if tbl and tbl.data and tbl.data.status ~= "playing" then
+				local char = lp.Character
+				local hum = char and char:FindFirstChildOfClass("Humanoid")
+				if hum then hum.Sit = false; hum.Jump = true end
+				task.wait(0.35)
+			end
+			local rankedRemote = CbRemotes and CbRemotes:FindFirstChild("Ranked")
+			if rankedRemote and rankedRemote:IsA("RemoteEvent") then
+				rankedRemote:FireServer("search")
+			else
+				local rUi = pg and pg:FindFirstChild("RankedUI")
+				clickUiButton(rUi, { "QUEUE NOW" })
+			end
+		else
+			if tbl and tbl.data then
+				local tid = tonumber(tbl.id) or (CbMySeat and tonumber(CbMySeat.tableId)) or 0
+				local cu = pg and pg:FindFirstChild("ChessUI")
+				if cu and clickUiButton(cu:FindFirstChild("Result"), { "Rematch" }) then
+					return
+				end
+				if tid > 0 and tbl.data.mode == "bot" then
+					local rematch = CbRemotes and CbRemotes:FindFirstChild("Rematch")
+					if rematch and rematch:IsA("RemoteEvent") then
+						rematch:FireServer(tid)
+						return
+					end
+				end
+				if cu and clickUiButton(cu:FindFirstChild("ModePanel"), { "Play a Bot" }) then
+					return
+				end
+				local choose = CbRemotes and CbRemotes:FindFirstChild("ChooseMode")
+				if choose and choose:IsA("RemoteEvent") and tid > 0 then
+					choose:FireServer(tid, "bot")
+					return
+				end
+			else
+				local tablesFolder = workspace:FindFirstChild("ChessTables")
+				local char = lp.Character
+				local hum = char and char:FindFirstChildOfClass("Humanoid")
+				local hrp = char and char:FindFirstChild("HumanoidRootPart")
+				if tablesFolder and hum and hrp and hrp:IsA("BasePart") then
+					for _, model in ipairs(tablesFolder:GetChildren()) do
+						if model.Name:match("^BotTable_") or model.Name:match("^ChessTable_") then
+							for _, seatName in ipairs({ "WhiteSeat", "BlackSeat" }) do
+								local seat = model:FindFirstChild(seatName)
+								if seat and seat:IsA("Seat") and seat.Occupant == nil then
+									hrp.CFrame = seat.CFrame + Vector3.new(0, 2, 0)
+									pcall(seat.Sit, seat, hum)
+									return
+								end
+							end
+						end
+					end
+				end
+			end
+		end
+		return
+	end
+
+	if IS_CHESS_COOKIE then
+		local pg = lp:FindFirstChild("PlayerGui")
+		local closeRemote = CK.connections and CK.connections:FindFirstChild("CloseMatch")
+		if closeRemote and closeRemote:IsA("RemoteEvent") then pcall(closeRemote.FireServer, closeRemote) end
+		if pg then
+			local gs = pg:FindFirstChild("GameStatus")
+			local endCard = gs and gs:FindFirstChild("EndCard")
+			if endCard and isGuiActuallyVisible(endCard) then
+				clickUiButton(endCard, { "Play Again", "Lobby", "Close", "Ok", "OK" })
+				task.wait(0.4)
+			end
+		end
+		if target == "ck:ranked" then
+			local qq = CK.connections and CK.connections:FindFirstChild("JoinQuickQue")
+			if qq and qq:IsA("RemoteEvent") then pcall(qq.FireServer, qq) end
+		else
+			local cas = pg and pg:FindFirstChild("casual")
+			local okBtn = cas and cas:FindFirstChild("BotDifficultySelect") and cas.BotDifficultySelect:FindFirstChild("Ok")
+			if okBtn and okBtn:IsA("GuiButton") and isGuiActuallyVisible(okBtn) then
+				if type(fireSignalFn) == "function" then pcall(fireSignalFn, okBtn.Activated) end
+			else
+				local solo = CK.connections and CK.connections:FindFirstChild("StartSoloGame")
+				if solo and solo:IsA("RemoteEvent") then pcall(solo.FireServer, solo) end
+				clickUiButton(pg and pg:FindFirstChild("casual"), { "Start Match", "Play" })
+			end
+		end
+		return
+	end
+
+	if not GameCtx then return end
+	if string.sub(target, 1, 4) == "bot:" then
+		local lvl = string.sub(target, 5)
+		local botInfo = CdBot and CdBot.LEVELS and CdBot.LEVELS[lvl]
+		if botInfo and botInfo.vip and not (GameCtx.profile and GameCtx.profile.vip) then
+			lvl = "pip"
+		end
+		CdAction:FireServer("playBot", { level = lvl, tc = "blitz", color = 0 })

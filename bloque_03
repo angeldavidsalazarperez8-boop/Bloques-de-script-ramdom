@@ -1,0 +1,288 @@
+		local b = table.clone(boardIn)
+		local deadline = os.clock() + math.min(timeBudgetSec, 0.35)
+		local sliceStart = os.clock()
+		local nodes = 0
+		local aborted = false
+
+		local function checkBudget(): boolean
+			nodes += 1
+			local now = os.clock()
+			if now > deadline then aborted = true; return true end
+			if nodes % 4 == 0 and (now - sliceStart) >= 0.0018 then
+				task.wait()
+				sliceStart = os.clock()
+				if os.clock() > deadline or not alive then aborted = true; return true end
+			end
+			return false
+		end
+
+		local function orderMoves(mvs: { NormMove }, onlyTactical: boolean, ply: number?): { NormMove }
+			local scored = {}
+			local isRoot = (ply == 0)
+			for _, m in ipairs(mvs) do
+				local cap = math.abs(b[m.to64] or 0)
+				local promo = m.promo or 0
+				if not onlyTactical or cap > 0 or promo > 0 then
+					local att = math.abs(b[m.from64] or 0)
+					local sc = (cap > 0 and (10000 + cap * 100 - att) or 0) + (promo * 500)
+					if cap > 0 or (isRoot and att >= 2) then
+						local see = seeMove(b, m.from64, m.to64, promo)
+						sc += (see >= 0) and (2000 + see) or (see - 15000)
+					end
+					table.insert(scored, { m = m, s = sc })
+				end
+			end
+			table.sort(scored, function(x, y) return x.s > y.s end)
+			local out = table.create(#scored)
+			for i, e in ipairs(scored) do out[i] = e.m end
+			return out
+		end
+
+		local function quiesce(cSide: number, cCastle: number, cEp: number, alpha: number, beta: number, qply: number): number
+			if checkBudget() then return alpha end
+			local stand = evalStatic(b, cSide)
+			if stand >= beta then return beta end
+			if stand > alpha then alpha = stand end
+			if qply >= 4 then return alpha end
+
+			local tacs = orderMoves(legalMoves(b, cSide, cCastle, cEp, true), true, 1)
+			for i = 1, math.min(10, #tacs) do
+				local m = tacs[i]
+				if seeMove(b, m.from64, m.to64, m.promo) >= -40 then
+					local u, nc, nep = makeMove(b, cCastle, cEp, m)
+					local sc = -quiesce(-cSide, nc, nep, -beta, -alpha, qply + 1)
+					unmakeMove(b, u)
+					if aborted then return alpha end
+					if sc >= beta then return beta end
+					if sc > alpha then alpha = sc end
+				end
+			end
+			return alpha
+		end
+
+		local function ab(cSide: number, cCastle: number, cEp: number, depth: number, alpha: number, beta: number, ply: number, preLegals: { NormMove }?): (number, NormMove?)
+			if checkBudget() then return alpha, nil end
+			local mvs = preLegals or legalMoves(b, cSide, cCastle, cEp, true)
+			if #mvs == 0 then
+				local kSq = findKing(b, cSide)
+				return (kSq ~= 0 and isAttacked(b, kSq, -cSide)) and (-90000 + ply) or 0, nil
+			end
+			if depth <= 0 then
+				return quiesce(cSide, cCastle, cEp, alpha, beta, 0), nil
+			end
+			local bestMv: NormMove? = nil
+			local ordered = orderMoves(mvs, false, ply)
+			local branchCap = (ply == 0) and #ordered or math.min(26, #ordered)
+			for i = 1, branchCap do
+				local m = ordered[i]
+				local u, nc, nep = makeMove(b, cCastle, cEp, m)
+				local sc = -ab(-cSide, nc, nep, depth - 1, -beta, -alpha, ply + 1, nil)
+				unmakeMove(b, u)
+				if aborted then return alpha, bestMv end
+				if sc > alpha then alpha = sc; bestMv = m end
+				if alpha >= beta then break end
+			end
+			return alpha, bestMv
+		end
+
+		local rootLegals = (#legals > 0) and legals or legalMoves(b, turn, castle, epSq)
+		local bestMv: NormMove? = nil
+		local bestScore = 0
+		for d = 1, maxDepth do
+			aborted = false
+			local sc, mv = ab(turn, castle, epSq, d, -100000, 100000, 0, rootLegals)
+			if aborted then break end
+			if mv then bestMv = mv; bestScore = sc end
+		end
+		if bestMv then return bestMv, bestScore end
+
+		local safeBest, safeScore = rootLegals[1], -999999
+		for _, m in ipairs(rootLegals) do
+			local see = seeMove(b, m.from64, m.to64, m.promo)
+			local u = makeMove(b, castle, epSq, m)
+			local kOpp = findKing(b, -turn)
+			local bonus = (kOpp ~= 0 and isAttacked(b, kOpp, turn)) and 35 or 0
+			local s = evalStatic(b, turn) + see + bonus
+			unmakeMove(b, u)
+			if s > safeScore then safeScore = s; safeBest = m end
+		end
+		return safeBest, safeScore
+	end
+
+	return {
+		parseFenMeta = parseFenMeta,
+		findKing = findKing,
+		isAttacked = isAttacked,
+		makeMove = makeMove,
+		unmakeMove = unmakeMove,
+		legalMoves = legalMoves,
+		seeMove = seeMove,
+		evalStatic = evalStatic,
+		findMateInOne = findMateInOne,
+		search = search,
+	}
+end)()
+
+local function scanCbControllers(force: boolean?)
+	local now = os.clock()
+	if not force and CbTablesMap and CbMySeat and CbBoard2DApi then
+		local pgNow = lp:FindFirstChild("PlayerGui")
+		local phNow = pgNow and pgNow:FindFirstChild("PuzzleHub")
+		local needPuzzle = phNow and phNow:IsA("ScreenGui") and phNow.Enabled and not (CbPuzzleStartMode and CbPuzzleSubmit and CbPuzzleState)
+		if not needPuzzle and (now - lastCbScanAt) < 1.5 then
+			return
+		end
+		if not needPuzzle then
+			return
+		end
+	end
+	if not force and (now - lastCbScanAt) < 1.5 then
+		return
+	end
+	lastCbScanAt = now
+
+	local pg = lp:FindFirstChild("PlayerGui")
+	if pg and not CbBoard2DApi then
+		local api = pg:FindFirstChild("Board2DApi")
+		if api and api:IsA("BindableFunction") then
+			CbBoard2DApi = api
+		end
+	end
+
+	if type(getConnectionsFn) == "function" and type(getUpvaluesFn) == "function" then
+		if (not CbTablesMap or not CbMySeat) and CbRemotes then
+			local ts = CbRemotes:FindFirstChild("TableState")
+			if ts and ts:IsA("RemoteEvent") then
+				local okC, conns = pcall(getConnectionsFn, ts.OnClientEvent)
+				if okC and type(conns) == "table" then
+					for _, conn in ipairs(conns) do
+						local fn = conn.Function
+						if type(fn) == "function" then
+							local src = type(debug) == "table" and type(debug.info) == "function" and debug.info(fn, "s") or ""
+							if src:find("ChessClient", 1, true) then
+								local okU, ups = pcall(getUpvaluesFn, fn)
+								if okU and type(ups) == "table" then
+									if type(ups[1]) == "table" then CbTablesMap = ups[1] end
+									if type(ups[2]) == "table" then CbClientG = ups[2] end
+									if type(ups[3]) == "table" then CbMySeat = ups[3] end
+									if type(ups[12]) == "function" then CbRenderFn = ups[12] end
+									break
+								end
+							end
+						end
+					end
+				end
+			end
+		end
+
+		if pg and (not CbPuzzleStartMode or not CbPuzzleSubmit or not CbPuzzleState) then
+			local ph = pg:FindFirstChild("PuzzleHub")
+			if ph and ph:IsA("ScreenGui") and (ph.Enabled or force) and (force or not cbCache.puzzleScanned) then
+				cbCache.puzzleScanned = true
+				local checked = 0
+				for _, d in ipairs(ph:GetDescendants()) do
+					if d:IsA("TextButton") then
+						checked += 1
+						local okC, conns = pcall(getConnectionsFn, d.Activated)
+						if okC and type(conns) == "table" then
+							for _, conn in ipairs(conns) do
+								local fn = conn.Function
+								if type(fn) == "function" then
+									local okU, ups = pcall(getUpvaluesFn, fn)
+									if okU and type(ups) == "table" then
+										for _, u in pairs(ups) do
+											if type(u) == "function" and type(debug) == "table" and type(debug.info) == "function" then
+												local uname = debug.info(u, "n")
+												if uname == "startMode" and not CbPuzzleStartMode then
+													CbPuzzleStartMode = u
+													local okSU, su = pcall(getUpvaluesFn, u)
+													if okSU and type(su) == "table" and type(su[14]) == "function" then
+														local okPU, pu = pcall(getUpvaluesFn, su[14])
+														if okPU and type(pu) == "table" and type(pu[11]) == "table" then
+															CbPuzzleState = pu[11]
+														end
+													end
+												elseif uname == "submit" and not CbPuzzleSubmit then
+													CbPuzzleSubmit = u
+													local okSU, su = pcall(getUpvaluesFn, u)
+													if okSU and type(su) == "table" and type(su[1]) == "table" and not CbPuzzleState then
+														CbPuzzleState = su[1]
+													end
+												end
+											end
+										end
+									end
+								end
+							end
+						end
+						if (CbPuzzleStartMode and CbPuzzleSubmit and CbPuzzleState) or checked >= 20 then break end
+					end
+				end
+			end
+		end
+
+		if pg and not CbShopRefreshFn and (force or not cbCache.shopScanned) then
+			cbCache.shopScanned = true
+			local shopUi = pg:FindFirstChild("ShopUI")
+			local openShop = shopUi and shopUi:FindFirstChild("OpenShop")
+			if openShop and openShop:IsA("BindableEvent") then
+				local okC, conns = pcall(getConnectionsFn, openShop.Event)
+				if okC and type(conns) == "table" and conns[1] and type(conns[1].Function) == "function" then
+					local okU, ups = pcall(getUpvaluesFn, conns[1].Function)
+					local openFn = okU and type(ups) == "table" and ups[1] or nil
+					if type(openFn) == "function" then
+						local okOU, ou = pcall(getUpvaluesFn, openFn)
+						local fn5 = okOU and type(ou) == "table" and ou[5] or nil
+						if type(fn5) == "function" then
+							local okRU, ru = pcall(getUpvaluesFn, fn5)
+							if okRU and type(ru) == "table" and type(ru[4]) == "function" then
+								CbShopRefreshFn = ru[4]
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+end
+
+local CK_PIECE_IDS = { Pawn = 1, Knight = 2, Bishop = 3, Rook = 4, Queen = 5, King = 6 }
+
+function CK.scan(force: boolean?)
+	local now = os.clock()
+	if not force and CK.matchClient and CK.clientUi and (now - (CK.lastScan or 0)) < 1.5 then
+		return
+	end
+	if not force and (now - (CK.lastScan or 0)) < 1.5 then
+		return
+	end
+	CK.lastScan = now
+
+	local pg = lp:FindFirstChild("PlayerGui")
+	if not pg then return end
+	if not CK.matchClient then
+		local cli = pg:FindFirstChild("Client")
+		local mc = cli and cli:FindFirstChild("MatchClient")
+		if mc and mc:IsA("ModuleScript") then
+			local ok, mod = pcall(require, mc)
+			if ok and type(mod) == "table" then CK.matchClient = mod end
+		end
+	end
+	if not CK.clientUi then
+		local menu = pg:FindFirstChild("Menu")
+		local cui = menu and menu:FindFirstChild("ClientUi")
+		if cui and cui:IsA("ModuleScript") then
+			local ok, mod = pcall(require, cui)
+			if ok and type(mod) == "table" then CK.clientUi = mod end
+		end
+	end
+	if CK.clientUi then
+		CK.shopMod = CK.shopMod or CK.clientUi.ShopScript
+		CK.invMod = CK.invMod or CK.clientUi.ShopModule
+	end
+end
+
+function CK.toSq64(x: number, y: number): number
+	return (y - 1) * 8 + (9 - x)
+end
+

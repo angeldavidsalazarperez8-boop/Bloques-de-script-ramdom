@@ -1,0 +1,288 @@
+	if CFG.ShowTop2Arrow and result.secondMove and result.secondMove.from64 and result.secondMove.to64 then
+		drawPixelArrow(container, absSize, result.secondMove.from64, result.secondMove.to64, flipped, CFG.Top2Color, 0.55, 0.72, 47)
+	end
+
+	local mainColor = (result.trusted == false) and Color3.fromRGB(239, 68, 68) or CFG.HintColor
+	drawPixelArrow(container, absSize, mv.from64, mv.to64, flipped, mainColor, 0.16, 1.0, 49)
+
+	hintResizeConn = frame:GetPropertyChangedSignal("AbsoluteSize"):Connect(function()
+		if alive and CFG.HintEnabled and currentHintResult == result and isMyTurn() then
+			task.defer(drawHint, result)
+		end
+	end)
+	return true
+end
+
+return clearHint, drawHint
+end)()
+
+local function updatePara(para: any, content: string)
+	if not para or type(para.SetContent) ~= "function" then return end
+	if paraCache[para] == content then return end
+	paraCache[para] = content
+	elevateIdentity()
+	pcall(para.SetContent, para, content)
+end
+
+local function safeNotify(opts: { Title: string, Content: string, Duration: number?, Type: string? })
+	if not Window or type(Window.Notify) ~= "function" then return end
+	elevateIdentity()
+	pcall(Window.Notify, Window, opts)
+end
+
+local function clickUiButton(root: Instance?, textMatch: { string }): boolean
+	if typeof(root) ~= "Instance" then return false end
+	for _, obj in ipairs(root:GetDescendants()) do
+		if (obj:IsA("TextButton") or obj:IsA("TextLabel")) and isGuiActuallyVisible(obj) then
+			for _, targetText in ipairs(textMatch) do
+				if obj.Text == targetText then
+					local btn: Instance? = obj:IsA("TextButton") and obj or obj.Parent
+					while btn and not btn:IsA("GuiButton") do btn = btn.Parent end
+					if btn and btn:IsA("GuiButton") and type(fireSignalFn) == "function" then
+						pcall(fireSignalFn, btn.Activated)
+						pcall(fireSignalFn, btn.MouseButton1Click)
+						return true
+					end
+				end
+			end
+		end
+	end
+	return false
+end
+
+local function claimRoChessTasks()
+	if not IS_ROCHESS or not App or not App.pages or not App.pages.tasks then return 0 end
+	local tasksPage = App.pages.tasks
+	if type(tasksPage.claim) ~= "function" then return 0 end
+	local t = App.tasks or (App.profile and App.profile.tasks)
+	if type(t) ~= "table" then return 0 end
+	local claimed = 0
+	local pMap, cMap, gMap = t.p or {}, t.c or {}, t.g or {}
+	for _, def in ipairs(RoConfig.DAILY_TASKS or {}) do
+		local goal = tonumber(gMap[def.id]) or def.goal or 1
+		if (tonumber(pMap[def.id]) or 0) >= goal and not cMap[def.id] then
+			pcall(tasksPage.claim, def.id)
+			claimed += 1
+		end
+	end
+	local w = t.w
+	if type(w) == "table" and not w.c and (tonumber(w.p) or 0) >= (tonumber(w.goal) or 1e9) then
+		pcall(tasksPage.claim, w.id)
+		claimed += 1
+	end
+	return claimed
+end
+
+local function claimCbDaily(): number
+	if not IS_CHESSBLOX then return 0 end
+	local pg = lp:FindFirstChild("PlayerGui")
+	local daily = pg and pg:FindFirstChild("PerksHUD") and pg.PerksHUD:FindFirstChild("Daily")
+	if daily then
+		for _, d in ipairs(daily:GetDescendants()) do
+			if d:IsA("TextButton") and d.Text:find("CLAIM", 1, true) and type(fireSignalFn) == "function" then
+				pcall(fireSignalFn, d.Activated)
+				pcall(fireSignalFn, d.MouseButton1Click)
+				return 1
+			end
+		end
+	end
+	return 0
+end
+
+local function refreshGoalsUI()
+	if not QuestGoalsPara then return end
+	scanControllers(false)
+
+	if IS_ROCHESS then
+		local p = App and App.profile
+		if not p then updatePara(QuestGoalsPara, "Loading profile..."); return end
+		local r = p.ratings or {}
+		local t = App.tasks or p.tasks or {}
+		local lines = {
+			string.format(
+				"B:%d Z:%d R:%d | Puz:%d | Tokens:%d",
+				r.bullet and r.bullet.r or 800, r.blitz and r.blitz.r or 800,
+				r.rapid and r.rapid.r or 800, p.puzzle and p.puzzle.r or 400, tonumber(t.tokens) or 0
+			),
+		}
+		local pMap, cMap, gMap = t.p or {}, t.c or {}, t.g or {}
+		for _, def in ipairs(RoConfig.DAILY_TASKS or {}) do
+			local goal = tonumber(gMap[def.id]) or def.goal or 1
+			local prog = math.min(tonumber(pMap[def.id]) or 0, goal)
+			local tag = cMap[def.id] and "[DONE]" or string.format("[%d/%d]", prog, goal)
+			table.insert(lines, string.format("%s %s", tag, string.format(def.fmt or def.label, goal)))
+		end
+		if type(t.w) == "table" then
+			local w = t.w
+			local wGoal = tonumber(w.goal) or 1
+			local wProg = math.min(tonumber(w.p) or 0, wGoal)
+			local wTag = w.c and "[DONE]" or string.format("[%d/%d]", wProg, wGoal)
+			table.insert(lines, string.format("%s Weekly: %s", wTag, tostring(w.label or w.id)))
+		end
+		updatePara(QuestGoalsPara, table.concat(lines, "\n"))
+		return
+	end
+
+	if IS_CHESSBLOX then
+		local elo = tonumber(lp:GetAttribute("Elo")) or 100
+		local rElo = tonumber(lp:GetAttribute("RankedElo")) or 1000
+		local lvl = tonumber(lp:GetAttribute("Level")) or 1
+		local xp = tonumber(lp:GetAttribute("XP")) or 0
+		local pawns = tonumber(lp:GetAttribute("Pawns")) or 0
+		local wins = tonumber(lp:GetAttribute("Wins")) or 0
+		local gamesN = tonumber(lp:GetAttribute("Games")) or 0
+		local dailyDay = tonumber(lp:GetAttribute("DailyDay")) or 0
+		local puzDone = lp:GetAttribute("PuzzleSolved") == true
+		local lines = {
+			string.format("Lv.%d (XP %d) | Pawns: %d", lvl, xp, pawns),
+			string.format("Elo: %d | Ranked: %d | W/G: %d/%d", elo, rElo, wins, gamesN),
+			string.format("Daily Day %d | Daily Puzzle: %s", dailyDay + 1, puzDone and "DONE" or "Pending"),
+		}
+		local rawAch = lp:GetAttribute("Ach")
+		if type(rawAch) == "string" and #rawAch > 0 then
+			if rawAch ~= cbCache.lastAchRaw then
+				cbCache.lastAchRaw = rawAch
+				cbCache.lastAchSummary = nil
+				local okA, achTbl = pcall(HttpService.JSONDecode, HttpService, rawAch)
+				if okA and type(achTbl) == "table" and type(achTbl.p) == "table" then
+					local ap = achTbl.p
+					cbCache.lastAchSummary = string.format(
+						"Puzzles: %d | Rush: %d | Streak: %d | Fast: %d",
+						tonumber(ap.puzzles) or 0, tonumber(ap.rush) or 0,
+						tonumber(ap.streak) or 0, tonumber(ap.fast) or 0
+					)
+				end
+			end
+			if cbCache.lastAchSummary then
+				table.insert(lines, cbCache.lastAchSummary)
+			end
+		end
+		updatePara(QuestGoalsPara, table.concat(lines, "\n"))
+		return
+	end
+
+	if IS_CHESS_COOKIE then
+		local refs = CK.profRefs
+		if not refs or not refs.elo or not refs.elo.Parent then
+			local pg = lp:FindFirstChild("PlayerGui")
+			local prof = pg and pg:FindFirstChild("profile")
+			if prof then
+				refs = {}
+				local rankSet = { BRONZE = true, SILVER = true, GOLD = true, PLATINUM = true, DIAMOND = true, MASTER = true, GRANDMASTER = true, UNRANKED = true }
+				for _, d in ipairs(prof:GetDescendants()) do
+					if d:IsA("TextLabel") then
+						if d.Name == "elo" and d.Text:find("ELO", 1, true) and not d.Text:find("change", 1, true) then
+							refs.elo = d
+						elseif d.Name == "info" and tonumber(d.Text) then
+							local p = d.Parent and d.Parent:FindFirstChild("title")
+							if p and p:IsA("TextLabel") and p.Text == "Ranked Wins" then refs.wins = d end
+						elseif d.Name == "title" and rankSet[string.upper(d.Text)] then
+							refs.tier = d
+						end
+					end
+				end
+				CK.profRefs = refs
+			end
+		end
+		local tier = (refs and refs.tier and refs.tier.Text) or "?"
+		local eloTxt = (refs and refs.elo and refs.elo.Text) or "?"
+		local winsTxt = (refs and refs.wins and refs.wins.Text) or "?"
+		local cm = CK.getMatch()
+		local mLine = cm and string.format("In Match (%s) | Round %d", tostring(cm.mode or "?"), tonumber(cm.round) or 1) or "In Lobby / Idle"
+		updatePara(QuestGoalsPara, string.format("Rank: %s | %s\nRanked Wins: %s\n%s", tier, eloTxt, winsTxt, mLine))
+		return
+	end
+
+	local p = GameCtx and GameCtx.profile
+	local prog = p and p.progress
+	if not p or not prog then updatePara(QuestGoalsPara, "Loading profile..."); return end
+	local r = p.ratings or {}
+	local lines = {
+		string.format(
+			"Lv.%d (%d/%d XP) | Coins %d\nB:%d Z:%d R:%d | Puz:%d",
+			tonumber(prog.level) or 1,
+			tonumber(prog.levelXp) or 0,
+			tonumber(prog.levelNeed) or 100,
+			tonumber(prog.coins) or 0,
+			r.bullet and r.bullet.rating or 400, r.blitz and r.blitz.rating or 400,
+			r.rapid and r.rapid.rating or 400, tonumber(p.puzzle) or 400
+		),
+	}
+	for _, g in ipairs(prog.goals or {}) do
+		local meta = CdProgression.goal(g.id)
+		local label = meta and meta.text or g.id
+		local target = meta and meta.target or "?"
+		local tag = g.done and "[DONE]" or string.format("[%s/%s]", tostring(g.progress or 0), tostring(target))
+		table.insert(lines, string.format("%s %s", tag, label))
+	end
+	updatePara(QuestGoalsPara, table.concat(lines, "\n"))
+end
+
+local function triggerHintAsync(force: boolean?)
+	elevateIdentity()
+	if not isMyTurn() then
+		clearHint()
+		if force then
+			safeNotify({ Title = "Hint", Content = "Not your turn.", Duration = 2, Type = "Warning" })
+		else
+			updatePara(HintStatusPara, "Opponent turn...")
+		end
+		return
+	end
+
+	local snap = getStateSnapshot()
+	if not snap or #snap.legalMoves == 0 then
+		if force then updatePara(HintStatusPara, "No legal moves.") end
+		return
+	end
+
+	local fen = snap.fen
+	if not force and fen then
+		if fen == inFlightHintFen then return end
+		if fen == lastHintFen then
+			if CFG.HintEnabled and currentHintResult and not (hintGui and hintGui.Parent) and not (Cb3DHintFolder and Cb3DHintFolder.Parent) then
+				drawHint(currentHintResult, snap)
+			end
+			return
+		end
+	end
+
+	requestSeq += 1
+	local mySeq = requestSeq
+	inFlightHintFen = fen
+	updatePara(HintStatusPara, "Analyzing (" .. CFG.ApiProvider .. ")...")
+
+	task.spawn(function()
+		elevateIdentity()
+		local res = solveBestMove(snap)
+		if res and res.trusted == false and CFG.StrictEngine and CFG.ApiProvider ~= "Offline AlphaBeta" and httpRequest and snap.fen then
+			updatePara(HintStatusPara, "Retrying Cloud Stockfish...")
+			task.wait(0.35)
+			if alive and mySeq == requestSeq and isMyTurn() then
+				local retry = EngineApi.stockfishOnline(snap.fen, math.min(13, CFG.Depth), snap.legalMoves)
+					or EngineApi.chessApi(snap.fen, CFG.Depth, snap.legalMoves, true)
+				if retry then
+					res = guardEngineMove(snap, retry)
+					res.fen = snap.fen
+				end
+			end
+		end
+		if inFlightHintFen == fen then inFlightHintFen = nil end
+		if not alive or mySeq ~= requestSeq or not res or not res.move then return end
+		if not isMyTurn() then
+			clearHint()
+			updatePara(HintStatusPara, "Opponent turn...")
+			return
+		end
+
+		local nowSnap = getStateSnapshot()
+		if not nowSnap or nowSnap.turn ~= snap.turn or (fen and nowSnap.fen ~= fen) then return end
+
+		lastHintFen = fen
+		local label = formatMoveLabel(nowSnap, res.move)
+		updatePara(HintStatusPara, string.format("%s | %s (%s)", label, tostring(res.evalText or "?"), tostring(res.source or "?")))
+
+		if CFG.HintEnabled then drawHint(res, nowSnap) end
+		if force or CFG.NotifyHints then
+			safeNotify({
+				Title = "Best Move",

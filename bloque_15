@@ -1,0 +1,288 @@
+			end
+		end
+
+		if alive and MOD_SKIN.unlocked and type(cosTable) == "table" then
+			local mergedEq = table.clone(cosTable.eq or {})
+			for k, v in pairs(MOD_SKIN.eq) do
+				if type(v) == "string" and v ~= "" then mergedEq[k] = v end
+			end
+			local patched = {
+				inv = buildAllRoSkinIds(),
+				eq = mergedEq,
+				extra = cosTable.extra or {},
+				crates = cosTable.crates or 0,
+				prompted = cosTable.prompted or false,
+			}
+			if App.settings and mergedEq.board then App.settings.theme = mergedEq.board end
+			return origSetCos(patched)
+		end
+		return origSetCos(cosTable)
+	end
+
+	App.request = function(payload)
+		if alive and MOD_SKIN.unlocked and type(payload) == "table" and payload.type == "equip" then
+			local kind, id = payload.kind, payload.id
+			if type(kind) == "string" and type(id) == "string" and not isRealOwnedRoSkin(id) then
+				MOD_SKIN.eq[kind] = id
+				task.defer(applyRoSkinState)
+				return { ok = true, cos = App.cos }
+			end
+		end
+		return origRequest(payload)
+	end
+end
+
+local function countTotalCdSkins(): number
+	if IS_ROCHESS or not CdCosmetics then return 0 end
+	local total = 0
+	for _, cat in ipairs(CdCosmetics.CATEGORIES or {}) do
+		local list = CdCosmetics[cat.key]
+		if type(list) == "table" then total += #list end
+	end
+	return total
+end
+
+local function snapshotRealCdSkins()
+	if IS_ROCHESS or not GameCtx or not GameCtx.profile then return nil end
+	local prog = GameCtx.profile.progress
+	if type(prog) ~= "table" then return env._CdRealSkins end
+	if prog.inventory ~= env._CdModInvRef and type(prog.inventory) == "table" then
+		env._CdRealSkins = {
+			inventory = cloneNestedMap(prog.inventory),
+			equipped = table.clone(prog.equipped or (CdCosmetics and CdCosmetics.DEFAULTS) or {}),
+		}
+	elseif not env._CdRealSkins then
+		env._CdRealSkins = {
+			inventory = cloneNestedMap(prog.inventory or {}),
+			equipped = table.clone(prog.equipped or (CdCosmetics and CdCosmetics.DEFAULTS) or {}),
+		}
+	end
+	return env._CdRealSkins
+end
+
+local function isRealOwnedCdSkin(cat: string, id: string): boolean
+	if IS_ROCHESS or not CdCosmetics then return false end
+	local item = CdCosmetics.item(cat, id)
+	if item and item.price == 0 then return true end
+	local real = snapshotRealCdSkins()
+	return real ~= nil and type(real.inventory) == "table" and type(real.inventory[cat]) == "table" and real.inventory[cat][id] == true
+end
+
+local function buildAllCdInventory(): { [string]: { [string]: boolean } }
+	local inv: { [string]: { [string]: boolean } } = {}
+	if not CdCosmetics then return inv end
+	for _, cat in ipairs(CdCosmetics.CATEGORIES or {}) do
+		local catMap: { [string]: boolean } = {}
+		for _, item in ipairs(CdCosmetics[cat.key] or {}) do
+			if type(item.id) == "string" then
+				catMap[item.id] = true
+			end
+		end
+		inv[cat.key] = catMap
+	end
+	return inv
+end
+
+local function patchCdProgressOnly(): boolean
+	if IS_ROCHESS or not MOD_SKIN.unlocked or not GameCtx or not GameCtx.profile or type(GameCtx.profile.progress) ~= "table" then
+		return false
+	end
+	local prog = GameCtx.profile.progress
+	snapshotRealCdSkins()
+	if prog.inventory ~= env._CdModInvRef then
+		local modInv = buildAllCdInventory()
+		env._CdModInvRef = modInv
+		prog.inventory = modInv
+	end
+	local real = snapshotRealCdSkins()
+	local eq = table.clone((real and real.equipped) or (CdCosmetics and CdCosmetics.DEFAULTS) or {})
+	for k, v in pairs(MOD_SKIN.eq) do
+		if type(v) == "string" and v ~= "" then eq[k] = v end
+	end
+	prog.equipped = eq
+	return true
+end
+
+local function applyCdSeatFrame(seatHost: any, frameId: string?)
+	if type(seatHost) ~= "table" or type(seatHost.seat) ~= "table" or type(seatHost.setSeat) ~= "function" then return end
+	if seatHost.seat.frame == frameId then return end
+	local nextSeat = table.clone(seatHost.seat)
+	nextSeat.frame = frameId
+	pcall(seatHost.setSeat, seatHost, nextSeat, seatHost.side)
+end
+
+local function applyCdActiveGameCosmetics(curGame: any, eq: { [string]: string }, restoring: boolean)
+	if type(curGame) ~= "table" or (curGame.you ~= 1 and curGame.you ~= -1) then return end
+	local mySeat = (curGame.you == 1) and curGame.white or curGame.black
+	if type(mySeat) ~= "table" then return end
+
+	env._CdRealMatchCos = env._CdRealMatchCos or {}
+	local gKey = tostring(curGame.id or "cur")
+	if not env._CdRealMatchCos[gKey] then
+		env._CdRealMatchCos[gKey] = {
+			trail = mySeat.trail,
+			capture = mySeat.capture,
+			frame = mySeat.frame,
+		}
+	end
+
+	if restoring then
+		local saved = env._CdRealMatchCos[gKey]
+		mySeat.trail = saved and saved.trail or eq.trails
+		mySeat.capture = saved and saved.capture or eq.captures
+		mySeat.frame = saved and saved.frame or eq.frames
+	else
+		mySeat.trail = eq.trails or mySeat.trail
+		mySeat.capture = eq.captures or mySeat.capture
+		mySeat.frame = eq.frames or mySeat.frame
+	end
+end
+
+local function applyCdSkinState()
+	if IS_ROCHESS or not CdCosmetics or not CdTheme then return end
+	scanControllers(false)
+	local real = snapshotRealCdSkins()
+	local prog = GameCtx and GameCtx.profile and GameCtx.profile.progress
+	local bv = (GameCtx and GameCtx.board) or BoardViewInstance
+
+	if not MOD_SKIN.unlocked then
+		env._CdSkinActive = false
+		env._CdModInvRef = nil
+		local eq = (real and table.clone(real.equipped)) or table.clone(CdCosmetics.DEFAULTS)
+		if type(prog) == "table" and real then
+			prog.inventory = cloneNestedMap(real.inventory)
+			prog.equipped = table.clone(real.equipped)
+		end
+		if type(bv) == "table" and not cdPreviewingBoard then
+			local bItem = CdCosmetics.item("boards", eq.boards) or CdCosmetics.boards[1]
+			local hItem = CdCosmetics.item("highlights", eq.highlights) or CdCosmetics.highlights[1]
+			local pItem = CdCosmetics.item("pieces", eq.pieces)
+			local wantLight = Color3.fromHex(bItem.light)
+			local wantDark = Color3.fromHex(bItem.dark)
+			local wantHl = Color3.fromHex(hItem.color)
+			if bv.lightColor ~= wantLight or bv.darkColor ~= wantDark or bv.highlightColor ~= wantHl or bv.fx ~= bItem.fx then
+				if type(bv.setTheme) == "function" then
+					pcall(bv.setTheme, bv, wantLight, wantDark, wantHl, bItem.fx)
+				end
+			end
+			local wantPieces = (CdTheme.PieceSets and CdTheme.PieceSets[eq.pieces]) or CdTheme.Piece
+			local wantPieceFx = pItem and pItem.fx or nil
+			if bv.pieceSet ~= wantPieces or bv.pieceFx ~= wantPieceFx then
+				local setPiecesFn = env._CdOrigSetPieceSet or bv.setPieceSet
+				if type(setPiecesFn) == "function" then
+					pcall(setPiecesFn, bv, wantPieces, wantPieceFx)
+				end
+			end
+		end
+		if GameCtx and GameCtx.bottom then
+			applyCdSeatFrame(GameCtx.bottom, eq.frames)
+		end
+		if GameViewInst and type(GameViewInst.current) == "function" then
+			local okG, curG = pcall(GameViewInst.current)
+			if okG and type(curG) == "table" then
+				applyCdActiveGameCosmetics(curG, eq, true)
+			end
+		end
+		if CdCollection and type(CdCollection.refreshAll) == "function" then
+			pcall(CdCollection.refreshAll)
+		end
+		if GameCtx and type(GameCtx.onProfile) == "function" and GameCtx.profile then
+			pcall(GameCtx.onProfile, GameCtx.profile)
+		end
+		return
+	end
+
+	env._CdSkinActive = true
+	patchCdProgressOnly()
+	local eq = (type(prog) == "table" and prog.equipped) or {}
+	for _, cat in ipairs(CdCosmetics.CATEGORIES or {}) do
+		if not eq[cat.key] then
+			eq[cat.key] = (MOD_SKIN.eq[cat.key]) or (real and real.equipped and real.equipped[cat.key]) or CdCosmetics.DEFAULTS[cat.key]
+		end
+	end
+
+	if type(bv) == "table" and not cdPreviewingBoard then
+		local bItem = CdCosmetics.item("boards", eq.boards) or CdCosmetics.boards[1]
+		local hItem = CdCosmetics.item("highlights", eq.highlights) or CdCosmetics.highlights[1]
+		local pItem = CdCosmetics.item("pieces", eq.pieces)
+		local wantLight = Color3.fromHex(bItem.light)
+		local wantDark = Color3.fromHex(bItem.dark)
+		local wantHl = Color3.fromHex(hItem.color)
+		if bv.lightColor ~= wantLight or bv.darkColor ~= wantDark or bv.highlightColor ~= wantHl or bv.fx ~= bItem.fx then
+			if type(bv.setTheme) == "function" then
+				pcall(bv.setTheme, bv, wantLight, wantDark, wantHl, bItem.fx)
+			end
+		end
+		local wantPieces = (CdTheme.PieceSets and CdTheme.PieceSets[eq.pieces]) or CdTheme.Piece
+		local wantPieceFx = pItem and pItem.fx or nil
+		if bv.pieceSet ~= wantPieces or bv.pieceFx ~= wantPieceFx then
+			local setPiecesFn = env._CdOrigSetPieceSet or bv.setPieceSet
+			if type(setPiecesFn) == "function" then
+				pcall(setPiecesFn, bv, wantPieces, wantPieceFx)
+			end
+		end
+	end
+
+	if GameCtx and GameCtx.bottom then
+		applyCdSeatFrame(GameCtx.bottom, eq.frames)
+	end
+	if GameViewInst and type(GameViewInst.current) == "function" then
+		local okG, curG = pcall(GameViewInst.current)
+		if okG and type(curG) == "table" then
+			applyCdActiveGameCosmetics(curG, eq, false)
+		end
+	end
+	if CdCollection and type(CdCollection.refreshAll) == "function" then
+		pcall(CdCollection.refreshAll)
+	end
+end
+
+local function installCdSkinHooks()
+	if not IS_CHESSDUELS then return end
+	scanControllers(false)
+	snapshotRealCdSkins()
+
+	if CdBoardView and type(CdBoardView.setPieceSet) == "function" and not env._CdOrigSetPieceSet then
+		env._CdOrigSetPieceSet = CdBoardView.setPieceSet
+	end
+	if env._CdOrigSetPieceSet and CdBoardView then
+		local origSetPieces = env._CdOrigSetPieceSet
+		CdBoardView.setPieceSet = function(self, pSet, pFx)
+			local res = origSetPieces(self, pSet, pFx)
+			if alive and MOD_SKIN.unlocked then
+				patchCdProgressOnly()
+				task.defer(applyCdSkinState)
+			end
+			return res
+		end
+	end
+
+	if GameCtx then
+		if type(GameCtx.onProfile) == "function" and not env._CdOrigOnProfile then
+			env._CdOrigOnProfile = GameCtx.onProfile
+		end
+		local origOnProfile = env._CdOrigOnProfile
+		GameCtx.onProfile = function(profile)
+			snapshotRealCdSkins()
+			if alive and MOD_SKIN.unlocked then
+				patchCdProgressOnly()
+			end
+			local res = origOnProfile and origOnProfile(profile)
+			if alive then
+				if MOD_SKIN.unlocked then
+					task.defer(applyCdSkinState)
+				end
+				task.defer(refreshGoalsUI)
+			end
+			return res
+		end
+
+		if type(GameCtx.previewBoard) == "function" and not env._CdOrigPreviewBoard then
+			env._CdOrigPreviewBoard = GameCtx.previewBoard
+		end
+		local origPreview = env._CdOrigPreviewBoard
+		if origPreview then
+			GameCtx.previewBoard = function(boardDef)
+				cdPreviewingBoard = (boardDef ~= nil)
+				local res = origPreview(boardDef)
+				if alive and MOD_SKIN.unlocked and boardDef == nil then

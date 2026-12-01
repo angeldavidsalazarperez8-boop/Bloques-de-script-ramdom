@@ -1,0 +1,288 @@
+						promo, from64, to64 = hi, lo // 100, lo % 100
+					else
+						from64, to64, promo = hi, lo // 100, lo % 100
+					end
+				else
+					from64, to64 = entry // 100, entry % 100
+				end
+				if promo == 0 and math.abs(board64[from64] or 0) == 1 and (to64 <= 8 or to64 >= 57) then
+					for _, pr in ipairs({ 5, 4, 3, 2 }) do
+						pushMove(from64, to64, pr, { from = from64, to = to64, promo = pr })
+					end
+				else
+					pushMove(from64, to64, promo, { from = from64, to = to64, promo = promo })
+				end
+			end
+		end
+		return out
+	end
+
+	local engSt = buildCbEngineState(board64, turn)
+	if engSt and CbEngine then
+		local okM, mvs = pcall(CbEngine.legalMoves, engSt)
+		if okM and type(mvs) == "table" then
+			for _, mv in ipairs(mvs) do
+				pushMove(mv.from, mv.to, tonumber(mv.promo) or 0, mv)
+			end
+		end
+	end
+	return out
+end
+
+local function getCurrentMode(): string
+	if IS_ROCHESS then
+		local s = App and App.session
+		return s and s.kind or "idle"
+	end
+	if IS_CHESSBLOX then
+		if isCbPuzzleActive() then
+			return (CbPuzzleState.mode == "rush") and "rush" or "puzzle"
+		end
+		local tbl = getCbActiveTable()
+		local d = tbl and tbl.data
+		if type(d) == "table" and d.status == "playing" then
+			return d.mode or "online"
+		end
+		return "idle"
+	end
+	if IS_CHESS_COOKIE then
+		local cm = CK.getMatch()
+		if cm then
+			if cm.mode == "sunfish" then return "bot" end
+			return tostring(cm.mode or "online")
+		end
+		return "idle"
+	end
+	if GameCtx and type(GameCtx.mode) == "function" then
+		local ok, m = pcall(GameCtx.mode)
+		if ok and type(m) == "string" then return m end
+	end
+	return "unknown"
+end
+
+local function isBoardVisible(): boolean
+	if IS_CHESSBLOX then
+		if isCbPuzzleActive() then return true end
+		local tbl = getCbActiveTable()
+		if type(tbl) == "table" and type(tbl.data) == "table" and tbl.data.status == "playing" then
+			return true
+		end
+		local pg = lp:FindFirstChild("PlayerGui")
+		local b2d = pg and pg:FindFirstChild("Board2D")
+		return b2d ~= nil and b2d:IsA("ScreenGui") and b2d.Enabled and b2d:FindFirstChild("Board") ~= nil and b2d.Board.Visible
+	end
+	if IS_CHESS_COOKIE then
+		return CK.getMatch() ~= nil and workspace:FindFirstChild("Board") ~= nil
+	end
+	local bv = BoardViewInstance
+	return type(bv) == "table" and typeof(bv.frame) == "Instance" and bv.frame.Parent ~= nil and isGuiActuallyVisible(bv.frame)
+end
+
+local function getActiveBoardKey(): string?
+	if IS_ROCHESS then
+		local s = App and App.session
+		if not s then return nil end
+		return tostring(s.id or s.kind) .. ":" .. tostring(s.ucis and #s.ucis or 0) .. ":" .. tostring(s.version or 0) .. ":" .. tostring(s.engine and s.engine.side or 0)
+	end
+	if IS_CHESSBLOX then
+		if isCbPuzzleActive() then
+			return "cbpuz:" .. tostring(CbPuzzleState.mode) .. ":" .. tostring(CbPuzzleState.turn) .. ":" .. tostring(CbPuzzleState.fen or "")
+		end
+		local tbl = getCbActiveTable()
+		local d = tbl and tbl.data
+		if type(d) ~= "table" then return nil end
+		return tostring(d.id or 0) .. ":" .. tostring(d.ply or 0) .. ":" .. tostring(d.turn or 0) .. ":" .. tostring(type(d.legal) == "table" and #d.legal or 0)
+	end
+	if IS_CHESS_COOKIE then
+		local cm = CK.getMatch()
+		if not cm then return nil end
+		return "ck:" .. tostring(cm.id or 0) .. ":" .. tostring(cm.round or 0) .. ":" .. tostring(cm.activeTeam)
+	end
+	local bv = BoardViewInstance
+	if not isValidCdBoardView(bv) then return nil end
+	local st = bv.state
+	return tostring(st.turn or 0) .. ":" .. tostring(st.ply or 0) .. ":" .. tostring(type(bv.legal) == "table" and #bv.legal or 0) .. ":" .. tostring(bv.side or 0)
+end
+
+local function isMyTurn(): boolean
+	if IS_ROCHESS then
+		if App and App.board then BoardViewInstance = App.board end
+		if not isBoardVisible() then return false end
+		local s = App and App.session
+		if not s or not ALLOWED_ROCHESS_KINDS[s.kind] or s.over then return false end
+		if type(s.status) == "function" then
+			local stOk, stVal = pcall(s.status, s)
+			if stOk and stVal ~= "ongoing" then return false end
+		end
+		if s.viewPly ~= nil and s.ucis and s.viewPly ~= #s.ucis then return false end
+		local pz = s.pz
+		if (s.kind == "puzzle" or s.kind == "rush") and pz then
+			if pz.busy or pz.done or pz.wrong then return false end
+		end
+		if s.myColor ~= 1 and s.myColor ~= -1 then return false end
+		if not s.engine or s.engine.side ~= s.myColor then return false end
+		return true
+	end
+
+	if IS_CHESSBLOX then
+		scanCbControllers(false)
+		if isCbPuzzleActive() then
+			if CbPuzzleState.solved or CbPuzzleState.busy then return false end
+			local you = tonumber(CbPuzzleState.you)
+			local turn = tonumber(CbPuzzleState.turn)
+			return (you == 1 or you == -1) and turn == you
+		end
+		local tbl, myColor = getCbActiveTable()
+		local d = tbl and tbl.data
+		if type(d) ~= "table" or d.status ~= "playing" then return false end
+		if myColor ~= 1 and myColor ~= -1 then return false end
+		if d.turn ~= myColor then return false end
+		if type(d.legal) ~= "table" or #d.legal == 0 then return false end
+		if CbClientG and CbClientG.handTask ~= nil then return false end
+		return true
+	end
+
+	if IS_CHESS_COOKIE then
+		CK.scan(false)
+		local cm = CK.getMatch()
+		if not cm then return false end
+		local myTeam = CK.getMyTeam(cm)
+		return myTeam ~= nil and cm.activeTeam == myTeam
+	end
+
+	scanControllers(false)
+	if not isBoardVisible() then return false end
+	local bv = BoardViewInstance
+	if not isValidCdBoardView(bv) then return false end
+	if type(bv.onMove) ~= "function" or type(bv.legal) ~= "table" or #bv.legal == 0 then return false end
+
+	local mode = getCurrentMode()
+	if mode == "home" or mode == "queue" or mode == "analysis" or mode == "review" or mode == "watch" or mode == "spectate" then
+		return false
+	end
+	if mode == "game" and GameViewInst and type(GameViewInst.current) == "function" then
+		local okG, curG = pcall(GameViewInst.current)
+		if okG and type(curG) == "table" and (curG.over or curG.past or curG.you == 0) then
+			return false
+		end
+	end
+
+	local side = bv.side
+	if mode == "puzzle" or mode == "lesson" then
+		if side ~= nil and side ~= 0 and bv.state.turn ~= side then return false end
+		return true
+	end
+	return (side == 1 or side == -1) and bv.state.turn == side
+end
+
+local function getStateSnapshot(): StateSnapshot?
+	scanControllers(false)
+
+	if IS_ROCHESS then
+		local bv = BoardViewInstance
+		if not bv then return nil end
+		local s = App and App.session
+		local eng = s and ALLOWED_ROCHESS_KINDS[s.kind] and s.engine or nil
+		if not eng then return nil end
+		local board64 = eng:boardArray()
+		local rawFen = eng:getFen()
+		local turn = eng.side or 1
+		local fen = sanitizeFen64(rawFen, board64, turn)
+
+		local legalMoves: { NormMove } = {}
+		for _, rawMv in ipairs(eng:legalMoves() or {}) do
+			local f64, t64 = Engine.moveSquares64(rawMv)
+			local promo = Engine.movePromo(rawMv) or 0
+			table.insert(legalMoves, {
+				uci = eng:moveToUci(rawMv),
+				from64 = f64,
+				to64 = t64,
+				promo = promo,
+				san = nil,
+				raw = rawMv,
+			})
+		end
+		return { fen = fen, board64 = board64, turn = turn, legalMoves = legalMoves, bv = bv }
+	end
+
+	if IS_CHESSBLOX then
+		if isCbPuzzleActive() then
+			local board64 = CbPuzzleState.board
+			local turn = tonumber(CbPuzzleState.turn) or 1
+			local fen = type(CbPuzzleState.fen) == "string" and sanitizeFen64(CbPuzzleState.fen, board64, turn)
+				or buildCbFen(board64, turn, nil)
+			local legalMoves = decodeCbLegalMoves(CbPuzzleState.legal, board64, turn)
+			local you = tonumber(CbPuzzleState.you) or turn
+			return {
+				fen = fen,
+				board64 = board64,
+				turn = turn,
+				legalMoves = legalMoves,
+				bv = { flipped = (you == -1), isPuzzle = true, frame = findCbPuzzleBoardFrame() },
+			}
+		end
+
+		local tbl, myColor = getCbActiveTable()
+		local d = tbl and tbl.data
+		if type(d) ~= "table" or type(d.board) ~= "table" then return nil end
+		local turn = tonumber(d.turn) or 1
+		local board64 = d.board
+		local fen = buildCbFen(board64, turn, d)
+		local legalMoves = decodeCbLegalMoves(d.legal, board64, turn)
+		return {
+			fen = fen,
+			board64 = board64,
+			turn = turn,
+			legalMoves = legalMoves,
+			bv = { flipped = (myColor == -1), tableRef = tbl, data = d },
+		}
+	end
+
+	if IS_CHESS_COOKIE then
+		local cm = CK.getMatch()
+		if not cm then return nil end
+		local board64 = CK.readBoard64(cm)
+		local turn = (cm.activeTeam == false) and -1 or 1
+		local rawFen: string? = nil
+		if CK.boardMod and type(CK.boardMod.createFENLine) == "function" then
+			local okF, f = pcall(CK.boardMod.createFENLine, cm)
+			if okF and type(f) == "string" then rawFen = f end
+		end
+		local fen = (rawFen and (sanitizeFen64(rawFen, board64, turn) or rawFen)) or buildCbFen(board64, turn, nil)
+		local castle, epSq = Engine64.parseFenMeta(fen)
+		local legalMoves = Engine64.legalMoves(board64, turn, castle, epSq)
+		local myTeam = CK.getMyTeam(cm)
+		return {
+			fen = fen,
+			board64 = board64,
+			turn = turn,
+			legalMoves = legalMoves,
+			bv = { flipped = (myTeam == false), cm = cm },
+		}
+	end
+
+	local bv = BoardViewInstance
+	if not bv or not isValidCdBoardView(bv) then return nil end
+	local st = bv.state
+	local rawLegals = (type(bv.legal) == "table" and #bv.legal > 0) and bv.legal or (Engine.legalMoves(st) or {})
+	local legalMoves: { NormMove } = {}
+	for _, rawMv in ipairs(rawLegals) do
+		table.insert(legalMoves, {
+			uci = Engine.uci(rawMv),
+			from64 = rawMv.from,
+			to64 = rawMv.to,
+			promo = rawMv.promo or 0,
+			san = nil,
+			raw = rawMv,
+		})
+	end
+	local okFen, rawFen = pcall(Engine.toFEN, st)
+	local fen = okFen and sanitizeFen64(rawFen, st.board, st.turn) or nil
+	return { fen = fen, board64 = st.board, turn = st.turn, legalMoves = legalMoves, bv = bv }
+end
+
+local function computeSanForMove(snap: StateSnapshot, mv: NormMove): string
+	if mv.san then return mv.san end
+	if IS_ROCHESS then
+		local eng = App and App.session and App.session.engine
+		if eng then

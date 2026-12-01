@@ -1,0 +1,288 @@
+	["Bot: Clara (600)"] = { kind = "match", value = "bot:clara" },
+	["Ranked Blitz"] = { kind = "match", value = "blitz" },
+	["Ranked Bullet"] = { kind = "match", value = "bullet" },
+	["Ranked Rapid"] = { kind = "match", value = "rapid" },
+	["Bot: Pip (200)"] = { kind = "match", value = "bot:pip" },
+	["Bot: Clover (500)"] = { kind = "match", value = "bot:clover" },
+	["Bot: Bramble (800)"] = { kind = "match", value = "bot:bramble" },
+	["Bot: Maple (1100)"] = { kind = "match", value = "bot:maple" },
+	["Bot: Flint (1400)"] = { kind = "match", value = "bot:flint" },
+	["Bot: Sable (1700)"] = { kind = "match", value = "bot:sable" },
+	["Bot: Onyx (2000)"] = { kind = "match", value = "bot:onyx" },
+	["Bot: Vesper (2300)"] = { kind = "match", value = "bot:vesper" },
+	["Bot Match (Auto)"] = { kind = "match", value = "cb:bot" },
+	["Ranked Match"] = { kind = "match", value = "cb:ranked" },
+	["Bot Match (Solaris)"] = { kind = "match", value = "ck:bot" },
+	["Quick Queue (Ranked)"] = { kind = "match", value = "ck:ranked" },
+	["Puzzles (Rated)"] = { kind = "puzzle", value = "rated" },
+	["Puzzle Rush"] = { kind = "puzzle", value = "rush" },
+}
+
+local function startQuickFarm()
+	if CFG.QuickFarmRunning then return end
+	CFG.AutoQuestRunning = false
+	CFG.AutoPuzzleRunning = false
+	CFG.AutoMatchRunning = false
+	if AutoQuestToggleCtrl and AutoQuestToggleCtrl.Get and AutoQuestToggleCtrl:Get() then
+		pcall(AutoQuestToggleCtrl.Set, AutoQuestToggleCtrl, false)
+	end
+
+	CFG.QuickFarmRunning = true
+	local spec = FARM_TARGET_MAP[CFG.QuickFarmTarget]
+	if not spec then
+		CFG.QuickFarmRunning = false
+		return
+	end
+
+	if spec.kind == "puzzle" then
+		runAutoPuzzle(spec.value, 0, nil)
+		task.spawn(function()
+			while alive and CFG.QuickFarmRunning and CFG.AutoPuzzleRunning do task.wait(0.3) end
+			CFG.QuickFarmRunning = false
+			updatePara(QuestStatusPara, "Farm stopped.")
+		end)
+	else
+		CFG.AutoMatchRunning = true
+		ensureAutoPlay(true)
+		task.spawn(function()
+			elevateIdentity()
+			while alive and CFG.QuickFarmRunning do
+				stepAutoMatchWithTarget(spec.value)
+				task.wait(0.8)
+			end
+			CFG.AutoMatchRunning = false
+			updatePara(QuestStatusPara, "Farm stopped.")
+		end)
+	end
+end
+
+return stopAllAutomation, startSmartAutoQuest, startQuickFarm
+end)()
+
+local MOD_SKIN = {
+	unlocked = false,
+	eq = {} :: { [string]: string },
+}
+
+local cdPreviewingBoard = false
+local syncSkinDropdownsCb: (() -> ())? = nil
+local STATE_FILE = "SonChess_v6_state.json"
+
+local function cloneNestedMap(src: any): { [string]: any }
+	local out: { [string]: any } = {}
+	if type(src) ~= "table" then return out end
+	for k, v in pairs(src) do
+		out[k] = (type(v) == "table") and table.clone(v) or v
+	end
+	return out
+end
+
+local function saveSessionState(withResume: boolean?)
+	if type(writeFileFn) ~= "function" then return end
+	local existing: { [string]: any } = {}
+	if type(isFileFn) == "function" and type(readFileFn) == "function" then
+		local okEx, raw = pcall(function()
+			return isFileFn(STATE_FILE) and readFileFn(STATE_FILE) or nil
+		end)
+		if okEx and type(raw) == "string" and #raw > 0 then
+			local okDec, tbl = pcall(HttpService.JSONDecode, HttpService, raw)
+			if okDec and type(tbl) == "table" then existing = tbl end
+		end
+	end
+
+	existing.cfg = {
+		ApiProvider = CFG.ApiProvider,
+		Depth = CFG.Depth,
+		StrictEngine = CFG.StrictEngine,
+		MoveDelay = CFG.MoveDelay,
+		HumanJitter = CFG.HumanJitter,
+		PuzzleDelay = CFG.PuzzleDelay,
+		QuestMatchMode = CFG.QuestMatchMode,
+		QuickFarmTarget = existing.cfg and existing.cfg.QuickFarmTarget or nil,
+		HideName = CFG.HideName,
+		HintEnabled = CFG.HintEnabled,
+		LiveHint = CFG.LiveHint,
+		ShowTop2Arrow = CFG.ShowTop2Arrow,
+		NotifyHints = CFG.NotifyHints,
+	}
+	existing.cfg[GAME_KEY .. "_farm"] = CFG.QuickFarmTarget
+	existing.skin = existing.skin or {}
+	existing.skin[GAME_KEY] = {
+		unlocked = MOD_SKIN.unlocked,
+		eq = table.clone(MOD_SKIN.eq),
+	}
+	if withResume and (CFG.AutoQuestRunning or CFG.QuickFarmRunning or CFG.AutoPlayEnabled) then
+		existing.resume = {
+			gameId = game.GameId,
+			ts = os.time(),
+			quest = CFG.AutoQuestRunning,
+			farm = CFG.QuickFarmRunning,
+			farmTarget = CFG.QuickFarmTarget,
+			autoplay = CFG.AutoPlayEnabled,
+		}
+	elseif withResume == false then
+		existing.resume = nil
+	end
+	pcall(writeFileFn, STATE_FILE, HttpService:JSONEncode(existing))
+end
+
+local function loadSessionState(): any
+	if type(isFileFn) ~= "function" or type(readFileFn) ~= "function" then return nil end
+	local ok, raw = pcall(function()
+		return isFileFn(STATE_FILE) and readFileFn(STATE_FILE) or nil
+	end)
+	if not ok or type(raw) ~= "string" or #raw == 0 then return nil end
+	local okDec, data = pcall(HttpService.JSONDecode, HttpService, raw)
+	if not okDec or type(data) ~= "table" then return nil end
+
+	if type(data.cfg) == "table" then
+		local c = data.cfg
+		if type(c.ApiProvider) == "string" then CFG.ApiProvider = c.ApiProvider end
+		if type(c.Depth) == "number" then CFG.Depth = math.clamp(math.floor(c.Depth), 8, 18) end
+		if type(c.StrictEngine) == "boolean" then CFG.StrictEngine = c.StrictEngine end
+		if type(c.MoveDelay) == "number" then CFG.MoveDelay = math.clamp(c.MoveDelay, 0, 3) end
+		if type(c.HumanJitter) == "number" then CFG.HumanJitter = math.clamp(c.HumanJitter, 0, 1) end
+		if type(c.PuzzleDelay) == "number" then CFG.PuzzleDelay = math.clamp(c.PuzzleDelay, 0.1, 2) end
+		if type(c.QuestMatchMode) == "string" then CFG.QuestMatchMode = c.QuestMatchMode end
+		if type(c[GAME_KEY .. "_farm"]) == "string" then CFG.QuickFarmTarget = c[GAME_KEY .. "_farm"] end
+		if type(c.HideName) == "boolean" then CFG.HideName = c.HideName end
+		if type(c.HintEnabled) == "boolean" then CFG.HintEnabled = c.HintEnabled end
+		if type(c.LiveHint) == "boolean" then CFG.LiveHint = c.LiveHint end
+		if type(c.ShowTop2Arrow) == "boolean" then CFG.ShowTop2Arrow = c.ShowTop2Arrow end
+		if type(c.NotifyHints) == "boolean" then CFG.NotifyHints = c.NotifyHints end
+	end
+	if type(data.skin) == "table" and type(data.skin[GAME_KEY]) == "table" then
+		local sk = data.skin[GAME_KEY]
+		MOD_SKIN.unlocked = sk.unlocked == true
+		if type(sk.eq) == "table" then
+			for k, v in pairs(sk.eq) do
+				if type(k) == "string" and type(v) == "string" and v ~= "" then
+					MOD_SKIN.eq[k] = v
+				end
+			end
+		end
+	end
+	return data.resume
+end
+
+local SkinMod: any = (function()
+local function snapshotRealRoSkins()
+	if not IS_ROCHESS or not App then return nil end
+	if not env._RoRealSkins and type(App.cos) == "table" then
+		local realOwned = {}
+		for _, id in ipairs(App.cos.inv or {}) do realOwned[id] = true end
+		env._RoRealSkins = {
+			inv = table.clone(App.cos.inv or {}),
+			eq = table.clone(App.cos.eq or {}),
+			extra = table.clone(App.cos.extra or {}),
+			crates = App.cos.crates or 0,
+			prompted = App.cos.prompted or false,
+			theme = App.settings and App.settings.theme or "green",
+			ownedMap = realOwned,
+		}
+	end
+	return env._RoRealSkins
+end
+
+local function isRealOwnedRoSkin(id: string): boolean
+	if not IS_ROCHESS or not RoCosmetics then return false end
+	local item = RoCosmetics.BY_ID[id]
+	if item and item.free == true then return true end
+	local real = snapshotRealRoSkins()
+	return real ~= nil and real.ownedMap[id] == true
+end
+
+local function buildAllRoSkinIds(): { string }
+	local allIds = {}
+	if RoCosmetics and type(RoCosmetics.ITEMS) == "table" then
+		for _, item in ipairs(RoCosmetics.ITEMS) do
+			if type(item.id) == "string" then table.insert(allIds, item.id) end
+		end
+	end
+	return allIds
+end
+
+local function refreshRoInventoryUI()
+	if IS_ROCHESS and App and App.pages and App.pages.inventory and type(App.pages.inventory.refresh) == "function" then
+		pcall(App.pages.inventory.refresh)
+	end
+end
+
+local function applyRoSkinState()
+	if not IS_ROCHESS or not App then return end
+	local real = snapshotRealRoSkins()
+	local origSetCos = env._RoOrigSetCos or App.setCos
+	local origApplySettings = App.applySettings
+
+	if not MOD_SKIN.unlocked then
+		if real then
+			local restoreCos = {
+				inv = table.clone(real.inv),
+				eq = table.clone(real.eq),
+				extra = table.clone(real.extra),
+				crates = real.crates,
+				prompted = real.prompted,
+			}
+			if App.settings then App.settings.theme = real.theme end
+			if type(origSetCos) == "function" then pcall(origSetCos, restoreCos) end
+			if type(origApplySettings) == "function" then pcall(origApplySettings) end
+			refreshRoInventoryUI()
+		end
+		return
+	end
+
+	local curCos = App.cos or { inv = {}, eq = {} }
+	local nextEq = table.clone(curCos.eq or (real and real.eq) or {})
+	for k, v in pairs(MOD_SKIN.eq) do
+		if type(v) == "string" and v ~= "" then nextEq[k] = v end
+	end
+	local modCos = {
+		inv = buildAllRoSkinIds(),
+		eq = nextEq,
+		extra = curCos.extra or {},
+		crates = curCos.crates or 0,
+		prompted = curCos.prompted or false,
+	}
+	if App.settings and nextEq.board then App.settings.theme = nextEq.board end
+	if type(origSetCos) == "function" then
+		pcall(origSetCos, modCos)
+	else
+		App.cos = modCos
+		if type(App.applyCosmetics) == "function" then pcall(App.applyCosmetics) end
+	end
+	if type(origApplySettings) == "function" then pcall(origApplySettings) end
+	refreshRoInventoryUI()
+end
+
+local function installRoSkinHooks()
+	if not IS_ROCHESS or not App then return end
+	snapshotRealRoSkins()
+
+	env._RoOrigOwns = env._RoOrigOwns or App.owns
+	env._RoOrigSetCos = env._RoOrigSetCos or App.setCos
+	env._RoOrigRequest = env._RoOrigRequest or App.request
+
+	local origOwns = env._RoOrigOwns
+	local origSetCos = env._RoOrigSetCos
+	local origRequest = env._RoOrigRequest
+
+	App.owns = function(id)
+		if alive and MOD_SKIN.unlocked and RoCosmetics and RoCosmetics.BY_ID[id] ~= nil then return true end
+		return origOwns(id)
+	end
+
+	App.setCos = function(cosTable)
+		if type(cosTable) == "table" then
+			local allCount = RoCosmetics and RoCosmetics.ITEMS and #RoCosmetics.ITEMS or 999
+			if #(cosTable.inv or {}) < allCount then
+				local realOwned = {}
+				for _, id in ipairs(cosTable.inv or {}) do realOwned[id] = true end
+				env._RoRealSkins = {
+					inv = table.clone(cosTable.inv or {}),
+					eq = table.clone(cosTable.eq or {}),
+					extra = table.clone(cosTable.extra or {}),
+					crates = cosTable.crates or 0,
+					prompted = cosTable.prompted or false,
+					theme = (cosTable.eq and cosTable.eq.board) or (App.settings and App.settings.theme) or "green",
+					ownedMap = realOwned,
+				}

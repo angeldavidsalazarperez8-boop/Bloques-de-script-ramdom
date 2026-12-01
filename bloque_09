@@ -1,0 +1,288 @@
+	line.Name = "ArrowSeg"
+	line.BorderSizePixel = 0
+	line.BackgroundColor3 = color
+	line.BackgroundTransparency = transparency
+	line.AnchorPoint = Vector2.new(0.5, 0.5)
+	line.Position = UDim2.fromOffset(mid.X, mid.Y)
+	line.Size = UDim2.fromOffset(len + thickness * 0.4, thickness)
+	line.Rotation = math.deg(math.atan2(diff.Y, diff.X))
+	line.ZIndex = zIndex
+	line.Parent = parent
+	local c = Instance.new("UICorner")
+	c.CornerRadius = UDim.new(1, 0)
+	c.Parent = line
+end
+
+local function drawPixelArrow(parent: Instance, boardSize: Vector2, fromSq: number, toSq: number, flipped: boolean, color: Color3, transparency: number, scaleFactor: number, zIndex: number)
+	local cellW, cellH = boardSize.X / 8, boardSize.Y / 8
+	local cellMin = math.min(cellW, cellH)
+	local fx1, fy1 = squareToCellCoords(fromSq, flipped)
+	local fx2, fy2 = squareToCellCoords(toSq, flipped)
+	local pFrom = Vector2.new((fx1 + 0.5) * cellW, (fy1 + 0.5) * cellH)
+	local pTo = Vector2.new((fx2 + 0.5) * cellW, (fy2 + 0.5) * cellH)
+	if (pTo - pFrom).Magnitude < 1 then return end
+
+	local df = math.abs((fromSq - 1) % 8 - (toSq - 1) % 8)
+	local dr = math.abs((fromSq - 1) // 8 - (toSq - 1) // 8)
+	local isKnight = (df == 1 and dr == 2) or (df == 2 and dr == 1)
+
+	local thickness = math.max(4, math.round(cellMin * 0.11 * scaleFactor))
+	local tipBack = cellMin * 0.18
+	local startOffset = cellMin * 0.16
+	local headLen = cellMin * 0.34 * scaleFactor
+	local lastDir: Vector2
+	local tipPoint: Vector2
+
+	if isKnight then
+		local delta = pTo - pFrom
+		local elbow = math.abs(delta.X) > math.abs(delta.Y) and Vector2.new(pTo.X, pFrom.Y) or Vector2.new(pFrom.X, pTo.Y)
+		local dir1 = (elbow - pFrom).Unit
+		local dir2 = (pTo - elbow).Unit
+		lastDir = dir2
+		tipPoint = pTo - dir2 * tipBack
+		drawArrowSegment(parent, pFrom + dir1 * startOffset, elbow, thickness, color, transparency, zIndex)
+		drawArrowSegment(parent, elbow, tipPoint, thickness, color, transparency, zIndex)
+	else
+		local dir = (pTo - pFrom).Unit
+		lastDir = dir
+		tipPoint = pTo - dir * tipBack
+		drawArrowSegment(parent, pFrom + dir * startOffset, tipPoint, thickness, color, transparency, zIndex)
+	end
+
+	local wingAngle = math.rad(38)
+	for _, sign in ipairs({ 1, -1 }) do
+		local a = wingAngle * sign
+		local cosA, sinA = math.cos(a), math.sin(a)
+		local rot = Vector2.new(lastDir.X * cosA - lastDir.Y * sinA, lastDir.X * sinA + lastDir.Y * cosA)
+		drawArrowSegment(parent, tipPoint, tipPoint - rot * headLen, thickness, color, transparency, zIndex + 1)
+	end
+end
+
+local function createSquareHighlight(parent: Instance, sq: number, flipped: boolean, fillColor: Color3, fillTrans: number, strokeColor: Color3, badgeText: string?, zIndex: number)
+	local fx, fy = squareToCellCoords(sq, flipped)
+	local box = Instance.new("Frame")
+	box.Name = "HintSquare_" .. tostring(sq)
+	box.BackgroundColor3 = fillColor
+	box.BackgroundTransparency = fillTrans
+	box.BorderSizePixel = 0
+	box.Position = UDim2.fromScale(fx / 8, fy / 8)
+	box.Size = UDim2.fromScale(0.125, 0.125)
+	box.ZIndex = zIndex
+	box.Parent = parent
+
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(0.12, 0)
+	corner.Parent = box
+
+	local stroke = Instance.new("UIStroke")
+	stroke.Color = strokeColor
+	stroke.Thickness = 2.5
+	stroke.Transparency = 0.15
+	stroke.Parent = box
+
+	if badgeText and #badgeText > 0 then
+		local lbl = Instance.new("TextLabel")
+		lbl.Name = "Badge"
+		lbl.BackgroundColor3 = strokeColor
+		lbl.BackgroundTransparency = 0.18
+		lbl.BorderSizePixel = 0
+		lbl.AnchorPoint = Vector2.new(1, 0)
+		lbl.Position = UDim2.fromScale(0.96, 0.04)
+		lbl.Size = UDim2.fromScale(0.52, 0.20)
+		lbl.Font = Enum.Font.GothamBold
+		lbl.Text = badgeText
+		lbl.TextColor3 = Color3.fromRGB(15, 20, 28)
+		lbl.TextScaled = true
+		lbl.ZIndex = zIndex + 2
+		lbl.Parent = box
+		local bc = Instance.new("UICorner")
+		bc.CornerRadius = UDim.new(0.3, 0)
+		bc.Parent = lbl
+	end
+end
+
+local function drawCb3DHint(result: any, curSnap: StateSnapshot): boolean
+	local function resolveSqPart(sq64: number): BasePart?
+		if IS_CHESS_COOKIE then
+			local b = workspace:FindFirstChild("Board")
+			if not b then return nil end
+			local x, y = CK.fromSq64(sq64)
+			local node = b:FindFirstChild(tostring(x) .. "," .. tostring(y))
+			if node then
+				if node:IsA("BasePart") then return node end
+				if node:IsA("Model") then return node.PrimaryPart or node:FindFirstChildWhichIsA("BasePart") end
+			end
+			return nil
+		end
+		local tbl = curSnap.bv and curSnap.bv.tableRef
+		local squares = tbl and tbl.squares
+		if typeof(squares) ~= "Instance" then return nil end
+		local p = squares:FindFirstChild(tostring(sq64))
+		return (p and p:IsA("BasePart")) and p or nil
+	end
+
+	local mv: NormMove = result.move
+	local fromPart = resolveSqPart(mv.from64)
+	local toPart = resolveSqPart(mv.to64)
+	if not fromPart or not toPart then
+		clearCb3DHint()
+		return false
+	end
+
+	local tbl = curSnap.bv and curSnap.bv.tableRef
+	local boardId = IS_CHESS_COOKIE and tostring(curSnap.bv and curSnap.bv.cm and curSnap.bv.cm.id or 0) or tostring(tbl and tbl.id or 0)
+	local hintKey = boardId .. ":" .. mv.uci .. ":" .. tostring(CFG.ShowTop2Arrow and (result.secondMove and result.secondMove.uci or "") or "")
+	if Cb3DHintFolder and Cb3DHintFolder.Parent and cbCache.last3DKey == hintKey then
+		return true
+	end
+	clearCb3DHint()
+	cbCache.last3DKey = hintKey
+
+	local folder = Instance.new("Folder")
+	folder.Name = "SonChess3DHint"
+	folder.Parent = workspace.CurrentCamera or workspace
+	Cb3DHintFolder = folder
+
+	local function makeSqPad(sqPart: BasePart, color: Color3, trans: number)
+		local pad = Instance.new("Part")
+		pad.Anchored = true
+		pad.CanCollide = false
+		pad.CanQuery = false
+		pad.CanTouch = false
+		pad.CastShadow = false
+		pad.Material = Enum.Material.SmoothPlastic
+		pad.Color = color
+		pad.Transparency = trans
+		pad.Size = Vector3.new(sqPart.Size.X * 0.9, 0.012, sqPart.Size.Z * 0.9)
+		pad.CFrame = sqPart.CFrame * CFrame.new(0, sqPart.Size.Y * 0.5 + 0.008, 0)
+		pad.Parent = folder
+	end
+
+	local function makeBar(a: Vector3, b: Vector3, color: Color3, trans: number, width: number)
+		local diff = b - a
+		local len = diff.Magnitude
+		if len < 0.04 then return end
+		local bar = Instance.new("Part")
+		bar.Anchored = true
+		bar.CanCollide = false
+		bar.CanQuery = false
+		bar.CanTouch = false
+		bar.CastShadow = false
+		bar.Material = Enum.Material.Neon
+		bar.Color = color
+		bar.Transparency = trans
+		bar.Size = Vector3.new(width, 0.016, len)
+		bar.CFrame = CFrame.lookAt((a + b) * 0.5, b)
+		bar.Parent = folder
+	end
+
+	local function make3DSeg(p1: Vector3, p2: Vector3, color: Color3, trans: number, radius: number, withHead: boolean)
+		local diff = p2 - p1
+		local len = diff.Magnitude
+		if len < 0.05 then return end
+		local width = radius * 2
+
+		if withHead then
+			local dir = diff.Unit
+			local headLen = math.clamp(len * 0.3, width * 1.4, width * 2.3)
+			local perp = Vector3.new(-dir.Z, 0, dir.X)
+			local shaftEnd = p2 - dir * (headLen * 0.35)
+			makeBar(p1, shaftEnd, color, trans, width)
+			local wL = p2 - dir * headLen + perp * (headLen * 0.65)
+			local wR = p2 - dir * headLen - perp * (headLen * 0.65)
+			makeBar(p2, wL, color, trans, width * 0.92)
+			makeBar(p2, wR, color, trans, width * 0.92)
+		else
+			makeBar(p1, p2, color, trans, width)
+		end
+	end
+
+	local function draw3DArrow(fPart: BasePart, tPart: BasePart, fSq: number, tSq: number, color: Color3, trans: number, radius: number, lift: number)
+		local pA = fPart.Position + Vector3.new(0, lift, 0)
+		local pB = tPart.Position + Vector3.new(0, lift, 0)
+		local df = math.abs((fSq - 1) % 8 - (tSq - 1) % 8)
+		local dr = math.abs((fSq - 1) // 8 - (tSq - 1) // 8)
+		if (df == 1 and dr == 2) or (df == 2 and dr == 1) then
+			local cSq = (dr == 2) and (((tSq - 1) // 8) * 8 + ((fSq - 1) % 8) + 1) or (((fSq - 1) // 8) * 8 + ((tSq - 1) % 8) + 1)
+			local cPart = resolveSqPart(cSq)
+			if cPart then
+				local pC = cPart.Position + Vector3.new(0, lift, 0)
+				make3DSeg(pA, pC, color, trans, radius, false)
+				make3DSeg(pC, pB, color, trans, radius, true)
+				return
+			end
+		end
+		make3DSeg(pA, pB, color, trans, radius, true)
+	end
+
+	local mainColor = (result.trusted == false) and Color3.fromRGB(239, 68, 68) or CFG.HintColor
+	makeSqPad(fromPart, CFG.FromColor, 0.72)
+	makeSqPad(toPart, CFG.ToColor, 0.68)
+
+	local sqSize = math.min(fromPart.Size.X, fromPart.Size.Z)
+	local yLift = math.max(fromPart.Size.Y, toPart.Size.Y) * 0.5 + 0.03
+	local mainRadius = math.max(0.045, sqSize * 0.085)
+	draw3DArrow(fromPart, toPart, mv.from64, mv.to64, mainColor, 0.18, mainRadius, yLift)
+
+	if CFG.ShowTop2Arrow and result.secondMove and result.secondMove.from64 and result.secondMove.to64 then
+		local f2 = resolveSqPart(result.secondMove.from64)
+		local t2 = resolveSqPart(result.secondMove.to64)
+		if f2 and t2 then
+			draw3DArrow(f2, t2, result.secondMove.from64, result.secondMove.to64, CFG.Top2Color, 0.48, mainRadius * 0.7, yLift + 0.03)
+		end
+	end
+	return true
+end
+
+drawHint = function(result: any, snap: StateSnapshot?): boolean
+	if not result or not result.move or not isMyTurn() then return false end
+	if hintResizeConn then hintResizeConn:Disconnect(); hintResizeConn = nil end
+	if hintGui then hintGui:Destroy(); hintGui = nil end
+
+	local curSnap = snap or getStateSnapshot()
+	if not curSnap then return false end
+	currentHintResult = result
+
+	local drew3D = false
+	if (IS_CHESSBLOX and not (curSnap.bv and curSnap.bv.isPuzzle)) or IS_CHESS_COOKIE then
+		drew3D = drawCb3DHint(result, curSnap)
+	else
+		clearCb3DHint()
+	end
+
+	local frame = findBoardFrame()
+	if not frame or not isGuiActuallyVisible(frame) then
+		return drew3D
+	end
+
+	local bv = curSnap.bv
+	local flipped = bv and (bv.flipped == true) or (curSnap.turn == -1)
+	local absSize = frame.AbsoluteSize
+	if absSize.X < 40 or absSize.Y < 40 then absSize = Vector2.new(480, 480) end
+
+	local container = Instance.new("Frame")
+	container.Name = "SonChessHint"
+	container.BackgroundTransparency = 1
+	if IS_CHESSBLOX and frame.Name == "Squares" and frame.Parent and frame.Parent:IsA("GuiObject") then
+		container.AnchorPoint = frame.AnchorPoint
+		container.Position = frame.Position
+		container.Size = frame.Size
+		container.ZIndex = 60
+		container.Parent = frame.Parent
+	else
+		container.Size = UDim2.fromScale(1, 1)
+		container.ZIndex = 45
+		container.Parent = frame
+	end
+	hintGui = container
+
+	local mv: NormMove = result.move
+	local pieceId = math.abs(curSnap.board64[mv.from64] or 0)
+	local fromBadge = (PIECE_CODES[pieceId] or "?") .. " " .. sq64ToAlg(mv.from64)
+	local promoTag = (mv.promo ~= 0) and ("=" .. (ID_TO_PROMO[mv.promo] or "Q")) or ""
+	local isCapture = (curSnap.board64[mv.to64] or 0) ~= 0
+	local toBadge = (isCapture and "x " or "> ") .. sq64ToAlg(mv.to64) .. promoTag
+
+	createSquareHighlight(container, mv.from64, flipped, CFG.FromColor, 0.72, CFG.FromColor, fromBadge, 46)
+	createSquareHighlight(container, mv.to64, flipped, CFG.ToColor, 0.66, CFG.ToColor, toBadge, 46)
+

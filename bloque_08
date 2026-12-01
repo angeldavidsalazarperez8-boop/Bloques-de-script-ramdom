@@ -1,0 +1,288 @@
+	local bestMove = nil
+	local bestGames = 0
+	for _, m in ipairs(data.moves) do
+		local tot = (tonumber(m.white) or 0) + (tonumber(m.draws) or 0) + (tonumber(m.black) or 0)
+		if tot >= 25 and tot > bestGames then
+			local resolved = resolveLegalMove(legalMoves, m.uci)
+			if resolved then
+				bestGames = tot
+				bestMove = resolved
+			end
+		end
+	end
+	return bestMove and { move = bestMove, evalText = "GM (" .. tostring(bestGames) .. ")", source = "Masters Book", depth = 16, trusted = true } or nil
+end
+
+local function raceBestEngines(fen: string, depth: number, legalMoves: { NormMove }): any
+	local results: { any } = {}
+	local doneCount = 0
+	local totalWorkers = 3
+
+	task.spawn(function()
+		local r = queryMoveLensApi(fen, depth, legalMoves, false)
+		if r then table.insert(results, r) end
+		doneCount += 1
+	end)
+	task.spawn(function()
+		local r = queryStockfishOnline(fen, math.min(15, depth), legalMoves)
+		if r then table.insert(results, r) end
+		doneCount += 1
+	end)
+	task.spawn(function()
+		local r = queryChessApiCom(fen, depth, legalMoves, false)
+		if r then table.insert(results, r) end
+		doneCount += 1
+	end)
+
+	local t0 = os.clock()
+	local firstAt: number? = nil
+	while alive and doneCount < totalWorkers do
+		local now = os.clock()
+		if (now - t0) >= 3.8 then break end
+		if #results > 0 then
+			if not firstAt then firstAt = now end
+			if (now - firstAt) >= 0.45 then break end
+		end
+		task.wait(0.025)
+	end
+
+	local best: any = nil
+	for _, cand in ipairs(results) do
+		if not best then
+			best = cand
+		elseif cand.isMate and not best.isMate then
+			best = cand
+		elseif cand.isMate == best.isMate and (tonumber(cand.depth) or 0) > (tonumber(best.depth) or 0) then
+			best = cand
+		end
+	end
+	return best
+end
+
+return {
+	tablebase = queryLichessTablebase,
+	cloudEval = queryLichessCloudEval,
+	moveLens = queryMoveLensApi,
+	stockfishOnline = queryStockfishOnline,
+	chessDb = queryChessDB,
+	chessApi = queryChessApiCom,
+	masters = queryLichessMasters,
+	race = raceBestEngines,
+}
+end)()
+
+local function solveBestMoveInternal(snap: StateSnapshot): any
+	local legalMoves = snap.legalMoves
+	if #legalMoves == 0 then return nil end
+
+	local puzzleRes = tryGetPuzzleSolution(snap)
+	if puzzleRes then return puzzleRes end
+
+	local lessonRes = trySolveLesson(snap)
+	if lessonRes then return lessonRes end
+
+	if #legalMoves == 1 then
+		return { move = legalMoves[1], evalText = "Forced", source = "Instant", depth = 99, fen = snap.fen, trusted = true }
+	end
+
+	local pieceCount, wk, bk = countPiecesAndKings64(snap.board64)
+	local isStandard = (wk == 1 and bk == 1)
+
+	if isStandard then
+		local mateMv = findMateInOne(snap)
+		if mateMv then
+			return { move = mateMv, evalText = "M#1", source = "Mate Scan", depth = 99, fen = snap.fen, isMate = true, trusted = true }
+		end
+	end
+
+	local fen = snap.fen
+	local provider = CFG.ApiProvider
+	local cacheKey = fen and (fen .. "|" .. provider .. "|d" .. tostring(CFG.Depth)) or nil
+	if cacheKey and evalCache[cacheKey] then
+		local cached = evalCache[cacheKey]
+		local verified = resolveLegalMove(legalMoves, cached.move.uci)
+		if verified then
+			local copy = table.clone(cached)
+			copy.move = verified
+			if cached.secondMove then
+				copy.secondMove = resolveLegalMove(legalMoves, cached.secondMove.uci)
+			end
+			return copy
+		end
+	end
+
+	local function finish(res: any)
+		res = guardEngineMove(snap, res)
+		res.fen = fen
+		if cacheKey then cachePut(cacheKey, res) end
+		return res
+	end
+
+	if provider ~= "Offline AlphaBeta" and isStandard and fen and httpRequest then
+		if pieceCount <= 7 then
+			local tb = EngineApi.tablebase(fen, legalMoves)
+			if tb then return finish(tb) end
+		end
+
+		if provider == "MoveLens SF19 (Max)" then
+			local ml = EngineApi.moveLens(fen, CFG.Depth, legalMoves, true)
+			if ml then return finish(ml) end
+			local sf = EngineApi.stockfishOnline(fen, math.min(15, CFG.Depth), legalMoves)
+			if sf then return finish(sf) end
+		elseif provider == "Stockfish.online (d15)" then
+			for _, d in ipairs({ math.min(15, CFG.Depth), 13, 11 }) do
+				local sf = EngineApi.stockfishOnline(fen, d, legalMoves)
+				if sf then return finish(sf) end
+			end
+		elseif provider == "ChessDB (Verified !)" then
+			local cdb = EngineApi.chessDb(fen, snap.turn, legalMoves)
+			if cdb then return finish(cdb) end
+			local live = EngineApi.race(fen, CFG.Depth, legalMoves)
+			if live then return finish(live) end
+		elseif provider == "Lichess Cloud (d20+)" then
+			local ce = EngineApi.cloudEval(fen, legalMoves)
+			if ce then return finish(ce) end
+			local gm = EngineApi.masters(fen, legalMoves)
+			if gm then return finish(gm) end
+			local live = EngineApi.race(fen, CFG.Depth, legalMoves)
+			if live then return finish(live) end
+		elseif provider == "Chess-API (d18)" then
+			local ca = EngineApi.chessApi(fen, CFG.Depth, legalMoves, true)
+			if ca then return finish(ca) end
+			local live = EngineApi.race(fen, CFG.Depth, legalMoves)
+			if live then return finish(live) end
+		else
+			local ceRes: any = nil
+			local cdbRes: any = nil
+			local ceDone, cdbDone = false, false
+
+			task.spawn(function()
+				ceRes = EngineApi.cloudEval(fen, legalMoves)
+				ceDone = true
+			end)
+			task.spawn(function()
+				cdbRes = EngineApi.chessDb(fen, snap.turn, legalMoves)
+				cdbDone = true
+			end)
+
+			local t0 = os.clock()
+			while alive and not (ceDone and cdbDone) do
+				if ceRes then break end
+				if (os.clock() - t0) >= 2.2 then break end
+				task.wait(0.025)
+			end
+			if ceRes then return finish(ceRes) end
+			if cdbRes then return finish(cdbRes) end
+
+			local live = EngineApi.race(fen, CFG.Depth, legalMoves)
+			if live then return finish(live) end
+
+			local sfRetry = EngineApi.stockfishOnline(fen, math.min(12, CFG.Depth), legalMoves)
+			if sfRetry then return finish(sfRetry) end
+
+			local gm = EngineApi.masters(fen, legalMoves)
+			if gm then return finish(gm) end
+
+			local ca = EngineApi.chessApi(fen, CFG.Depth, legalMoves, false)
+			if ca then return finish(ca) end
+		end
+	end
+
+	local abMove, abScore = localAlphaBetaFallback(snap, 4, 0.35)
+	return guardEngineMove(snap, {
+		move = abMove,
+		evalText = abScore and formatCpEval(abScore) or "Offline",
+		source = "Engine64 d4",
+		depth = 4,
+		fen = fen,
+		trusted = false,
+	})
+end
+
+local function solveBestMove(snap: StateSnapshot): any
+	local fen = snap.fen
+	local dedupKey = fen and (fen .. "|" .. CFG.ApiProvider .. "|" .. tostring(CFG.Depth)) or nil
+	if dedupKey and pendingByFen[dedupKey] then
+		local entry = pendingByFen[dedupKey]
+		while alive and not entry.done do task.wait(0.03) end
+		if entry.result and entry.result.move then
+			local verified = resolveLegalMove(snap.legalMoves, entry.result.move.uci)
+			if verified then
+				local copy = table.clone(entry.result)
+				copy.move = verified
+				return copy
+			end
+		end
+	end
+
+	local entry = { done = false, result = nil }
+	if dedupKey then pendingByFen[dedupKey] = entry end
+	local ok, res = pcall(solveBestMoveInternal, snap)
+	entry.result = ok and res or nil
+	entry.done = true
+	if dedupKey and pendingByFen[dedupKey] == entry then pendingByFen[dedupKey] = nil end
+	return entry.result
+end
+
+local clearHint, drawHint = (function()
+local drawHint
+
+local function findBoardFrame(): GuiObject?
+	if IS_CHESS_COOKIE then
+		return nil
+	end
+	if IS_CHESSBLOX then
+		if isCbPuzzleActive() then
+			return findCbPuzzleBoardFrame()
+		end
+		local pg = lp:FindFirstChild("PlayerGui")
+		local b2d = pg and pg:FindFirstChild("Board2D")
+		if b2d and b2d:IsA("ScreenGui") and b2d.Enabled then
+			local b = b2d:FindFirstChild("Board")
+			if b and b:IsA("GuiObject") and b.Visible then
+				return (b:FindFirstChild("Squares") :: GuiObject?) or b
+			end
+		end
+		return nil
+	end
+	if BoardViewInstance and typeof(BoardViewInstance.frame) == "Instance" and BoardViewInstance.frame.Parent then
+		return BoardViewInstance.frame
+	end
+	local pg = lp:FindFirstChild("PlayerGui")
+	if not pg then return nil end
+	for _, desc in ipairs(pg:GetDescendants()) do
+		if desc.Name == "Board" and desc:IsA("GuiObject") and desc.Visible then return desc end
+	end
+	return nil
+end
+
+local function squareToCellCoords(sq: number, flipped: boolean): (number, number)
+	local f = (sq - 1) % 8
+	local r = (sq - 1) // 8
+	return flipped and (7 - f) or f, flipped and r or (7 - r)
+end
+
+local function clearCb3DHint()
+	cbCache.last3DKey = nil
+	if Cb3DHintFolder then
+		pcall(Cb3DHintFolder.Destroy, Cb3DHintFolder)
+		Cb3DHintFolder = nil
+	end
+end
+
+local function clearHint()
+	currentHintResult = nil
+	inFlightHintFen = nil
+	lastHintFen = nil
+	requestSeq += 1
+	if hintResizeConn then hintResizeConn:Disconnect(); hintResizeConn = nil end
+	if hintGui then hintGui:Destroy(); hintGui = nil end
+	clearCb3DHint()
+end
+
+local function drawArrowSegment(parent: Instance, p1: Vector2, p2: Vector2, thickness: number, color: Color3, transparency: number, zIndex: number)
+	local diff = p2 - p1
+	local len = diff.Magnitude
+	if len < 1 then return end
+	local mid = (p1 + p2) / 2
+	local line = Instance.new("Frame")

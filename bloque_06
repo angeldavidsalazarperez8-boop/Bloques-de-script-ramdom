@@ -1,0 +1,288 @@
+			local ok, s = pcall(eng.moveToSan, eng, mv.raw)
+			if ok and type(s) == "string" then
+				mv.san = s
+				return s
+			end
+		end
+		return mv.uci
+	end
+	if IS_CHESSBLOX or IS_CHESS_COOKIE then
+		local promoTag = (mv.promo ~= 0) and ("=" .. (ID_TO_PROMO[mv.promo] or "Q")) or ""
+		mv.san = sq64ToAlg(mv.from64) .. sq64ToAlg(mv.to64) .. string.lower(promoTag)
+		return mv.san :: string
+	end
+	local ok, s = pcall(Engine.san, Engine.clone(snap.bv.state), mv.raw)
+	mv.san = (ok and type(s) == "string") and s or mv.uci
+	return mv.san :: string
+end
+
+local function formatMoveLabel(snap: StateSnapshot, mv: NormMove): string
+	local piece = math.abs(snap.board64[mv.from64] or 0)
+	local pCode = PIECE_CODES[piece] or "?"
+	local promoTag = (mv.promo ~= 0) and ("=" .. (ID_TO_PROMO[mv.promo] or "Q")) or ""
+	return string.format("[%s] %s -> %s%s (%s)", pCode, sq64ToAlg(mv.from64), sq64ToAlg(mv.to64), promoTag, computeSanForMove(snap, mv))
+end
+
+local function resolveLegalMove(legalMoves: { NormMove }, uci: string): NormMove?
+	if type(uci) ~= "string" or #uci < 4 then return nil end
+	uci = string.lower(uci)
+	local fromSq = algToSq64(string.sub(uci, 1, 2))
+	local toSq = algToSq64(string.sub(uci, 3, 4))
+	if not fromSq or not toSq then return nil end
+	local promoChar = #uci >= 5 and string.sub(uci, 5, 5) or nil
+	local promoId = promoChar and PROMO_TO_ID[promoChar] or nil
+
+	local fallback: NormMove? = nil
+	for _, mv in ipairs(legalMoves) do
+		if mv.from64 == fromSq and mv.to64 == toSq then
+			if promoId then
+				if mv.promo == promoId then return mv end
+			elseif mv.promo == 0 or mv.promo == 5 then
+				return mv
+			end
+			fallback = fallback or mv
+		end
+	end
+	return fallback
+end
+
+local function executeMoveOnBoard(snap: StateSnapshot, mv: NormMove): boolean
+	local bv = snap.bv
+	if not bv then return false end
+	if IS_ROCHESS then
+		if type(bv.commit) == "function" then
+			local ok = pcall(bv.commit, bv, mv.from64, mv.to64, mv.promo or 0, false)
+			if ok then return true end
+		end
+		return false
+	end
+	if IS_CHESSBLOX then
+		local promoArg = (mv.promo ~= 0) and mv.promo or nil
+		if bv.isPuzzle and type(CbPuzzleSubmit) == "function" then
+			local ok = pcall(CbPuzzleSubmit, mv.from64, mv.to64, promoArg)
+			if ok then return true end
+		end
+		if CbBoard2DApi then
+			local ok, res = pcall(CbBoard2DApi.Invoke, CbBoard2DApi, "move", mv.from64, mv.to64, promoArg)
+			if ok and res ~= false then return true end
+		end
+		return false
+	end
+	if IS_CHESS_COOKIE then
+		local mc = CK.matchClient
+		if not mc or type(mc.clickOnTile) ~= "function" then return false end
+		local x1, y1 = CK.fromSq64(mv.from64)
+		local x2, y2 = CK.fromSq64(mv.to64)
+		local ok1 = pcall(mc.clickOnTile, mc, x1, y1)
+		task.wait(0.05)
+		local ok2 = pcall(mc.clickOnTile, mc, x2, y2)
+		if mv.promo ~= 0 then
+			local wantName = ({ [2] = "Knight", [3] = "Bishop", [4] = "Rook", [5] = "Queen" })[mv.promo] or "Queen"
+			local wantLow = string.lower(wantName)
+			local pg = lp:FindFirstChild("PlayerGui")
+			local deadline = os.clock() + 0.55
+			while pg and os.clock() < deadline do
+				local clicked = false
+				for _, guiName in ipairs({ "GameStatus", "Client", "TileInfo", "ScreenGui" }) do
+					local g = pg:FindFirstChild(guiName)
+					if g then
+						for _, d in ipairs(g:GetDescendants()) do
+							if d:IsA("GuiButton") and isGuiActuallyVisible(d) then
+								local nLow = string.lower(d.Name)
+								local tLow = d:IsA("TextButton") and string.lower(d.Text) or ""
+								if nLow == wantLow or tLow == wantLow or nLow:find(wantLow, 1, true) then
+									if type(fireSignalFn) == "function" then pcall(fireSignalFn, d.Activated) end
+									if type(getConnectionsFn) == "function" then
+										local okC, conns = pcall(getConnectionsFn, d.Activated)
+										if okC and type(conns) == "table" then
+											for _, c in ipairs(conns) do
+												if c.Function then pcall(c.Function) end
+											end
+										end
+									end
+									clicked = true
+									break
+								end
+							end
+						end
+					end
+					if clicked then break end
+				end
+				if clicked then break end
+				task.wait(0.03)
+			end
+		end
+		return ok1 and ok2
+	end
+	if type(bv.commit) == "function" then
+		local ok = pcall(bv.commit, bv, mv.raw, true, true)
+		if ok then return true end
+	end
+	if type(bv.onMove) == "function" then
+		local ok = pcall(bv.onMove, mv.raw, true)
+		if ok then return true end
+	end
+	CdAction:FireServer("move", { from = mv.from64, to = mv.to64, promo = mv.promo or 0 })
+	return true
+end
+
+local function getCdPuzzleState(): (any, number?)
+	if not IS_CHESSDUELS or not PuzzleViewInst or type(getUpvaluesFn) ~= "function" or type(PuzzleViewInst.hint) ~= "function" then
+		return nil, nil
+	end
+	local ok, ups = pcall(getUpvaluesFn, PuzzleViewInst.hint)
+	if not ok or type(ups) ~= "table" then return nil, nil end
+
+	local puzzleObj: any = nil
+	local evenNums: { number } = {}
+	local otherNums: { number } = {}
+	for _, v in pairs(ups) do
+		if type(v) == "table" and type(v.moves) == "table" and type(v.fen) == "string" then
+			puzzleObj = v
+		elseif type(v) == "number" and v >= 1 and v % 1 == 0 then
+			if v >= 2 and v % 2 == 0 then
+				table.insert(evenNums, v)
+			else
+				table.insert(otherNums, v)
+			end
+		end
+	end
+	if not puzzleObj then return nil, nil end
+	table.sort(evenNums)
+	table.sort(otherNums)
+	return puzzleObj, evenNums[1] or otherNums[1]
+end
+
+local function tryGetPuzzleSolution(snap: StateSnapshot): any
+	local mode = getCurrentMode()
+	if mode ~= "puzzle" and mode ~= "rush" then return nil end
+
+	if IS_ROCHESS then
+		local pz = App and App.session and App.session.pz
+		if type(pz) == "table" and type(pz.sol) == "table" and type(pz.step) == "number" then
+			local uci = pz.sol[pz.step]
+			if type(uci) == "string" then
+				local mv = resolveLegalMove(snap.legalMoves, uci)
+				if mv then
+					return { move = mv, evalText = "R:" .. tostring(pz.data and pz.data.rating or "?"), source = "Puzzle", fen = snap.fen, depth = 99, trusted = true }
+				end
+			end
+		end
+		return nil
+	end
+
+	if IS_CHESSBLOX then
+		if type(CbPuzzleState) == "table" then
+			local solLine = CbPuzzleState.line or CbPuzzleState.sol
+			local step = tonumber(CbPuzzleState.index) or tonumber(CbPuzzleState.step) or 1
+			if type(solLine) == "table" and type(solLine[step]) == "string" then
+				local mv = resolveLegalMove(snap.legalMoves, solLine[step])
+				if mv then
+					return { move = mv, evalText = "R:" .. tostring(CbPuzzleState.rating or "?"), source = "Puzzle", fen = snap.fen, depth = 99, trusted = true }
+				end
+			end
+		end
+		return nil
+	end
+
+	local puzzleObj, stepIdx = getCdPuzzleState()
+	if not puzzleObj then return nil end
+
+	local uci = stepIdx and puzzleObj.moves[stepIdx] or nil
+	if type(uci) == "string" then
+		local mv = resolveLegalMove(snap.legalMoves, uci)
+		if mv then
+			return { move = mv, evalText = "R:" .. tostring(puzzleObj.rating or "?"), source = "Puzzle", fen = snap.fen, depth = 99, trusted = true }
+		end
+	end
+	for i = 2, #puzzleObj.moves, 2 do
+		local cand = puzzleObj.moves[i]
+		if type(cand) == "string" then
+			local mv = resolveLegalMove(snap.legalMoves, cand)
+			if mv then
+				return { move = mv, evalText = "R:" .. tostring(puzzleObj.rating or "?"), source = "Puzzle", fen = snap.fen, depth = 99, trusted = true }
+			end
+		end
+	end
+	return nil
+end
+
+local function getCurrentLessonGoal(): string?
+	if not IS_CHESSDUELS or not LessonViewInst or type(LessonViewInst.loadStep) ~= "function" or type(getUpvaluesFn) ~= "function" then
+		return nil
+	end
+	local ok, ups = pcall(getUpvaluesFn, LessonViewInst.loadStep)
+	if not ok or type(ups) ~= "table" then return nil end
+	for _, v in pairs(ups) do
+		if type(v) == "table" and type(v.goal) == "string" and type(v.fen) == "string" then
+			return v.goal
+		end
+	end
+	return nil
+end
+
+local function bfsCdLessonMove(state: any, legalMoves: { NormMove }, predicate: (any, number) -> boolean): NormMove?
+	local startSq: number? = nil
+	for i = 1, 64 do
+		if state.board[i] > 0 then startSq = i; break end
+	end
+	if not startSq then return nil end
+
+	local queue: { { state: any, firstUci: string? } } = { { state = Engine.clone(state), firstUci = nil } }
+	local visited: { [number]: boolean } = { [startSq] = true }
+	local head = 1
+
+	while head <= #queue and head <= 160 do
+		local node = queue[head]
+		head += 1
+		if head == 2 then
+			for _, mv in ipairs(legalMoves) do
+				if not visited[mv.to64] then
+					visited[mv.to64] = true
+					if predicate(node.state, mv.to64) then return mv end
+					local nextSt = Engine.clone(node.state)
+					Engine.makeMove(nextSt, mv.raw)
+					nextSt.turn = 1
+					nextSt.ep = 0
+					table.insert(queue, { state = nextSt, firstUci = mv.uci })
+				end
+			end
+		else
+			for _, rawMv in ipairs(Engine.pseudoMoves(node.state)) do
+				if not visited[rawMv.to] then
+					visited[rawMv.to] = true
+					if predicate(node.state, rawMv.to) then
+						local verified = node.firstUci and resolveLegalMove(legalMoves, node.firstUci)
+						if verified then return verified end
+					end
+					local nextSt = Engine.clone(node.state)
+					Engine.makeMove(nextSt, rawMv)
+					nextSt.turn = 1
+					nextSt.ep = 0
+					table.insert(queue, { state = nextSt, firstUci = node.firstUci })
+				end
+			end
+		end
+	end
+	return nil
+end
+
+local function trySolveLesson(snap: StateSnapshot): any
+	if not IS_CHESSDUELS or getCurrentMode() ~= "lesson" then return nil end
+	local bv = snap.bv
+	local state = bv.state
+	local legalMoves = snap.legalMoves
+	local lessonGoal = getCurrentLessonGoal()
+	local pieceCount, wk, bk = countPiecesAndKings64(snap.board64)
+
+	if wk == 1 and bk == 1 then
+		if lessonGoal == "castle" or (not lessonGoal and pieceCount <= 6) then
+			for _, mv in ipairs(legalMoves) do
+				if mv.raw.kind == Engine.CASTLE_K or mv.raw.kind == Engine.CASTLE_Q then
+					return { move = mv, evalText = "Castle", source = "Lesson", fen = snap.fen, depth = 99, trusted = true }
+				end
+			end
+		end
+		if lessonGoal == "check" then
+			local clone = Engine.clone(state)
+			for _, mv in ipairs(legalMoves) do
